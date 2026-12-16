@@ -1,0 +1,48 @@
+package com.example
+
+import android.content.Context
+import com.example.data.local.ClipDatabase
+import com.example.data.local.ClipHistoryRepository
+import com.example.data.local.SettingsRepository
+import com.example.imou.ImouOpenApiClient
+import com.example.media.ClipCaptureEngine
+import com.example.media.MediaStoreClipSaver
+import com.example.work.CaptureScheduler
+
+class AppContainer(context: Context) {
+    private val appContext = context.applicationContext
+
+    val settingsRepository: SettingsRepository by lazy {
+        SettingsRepository(appContext)
+    }
+
+    private val clipDatabase: ClipDatabase by lazy {
+        ClipDatabase.getInstance(appContext)
+    }
+
+    val clipHistoryRepository: ClipHistoryRepository by lazy {
+        ClipHistoryRepository(clipDatabase.clipHistoryDao())
+    }
+
+    val imouOpenApiClient: ImouOpenApiClient by lazy {
+        ImouOpenApiClient(settingsRepository)
+    }
+
+    val mediaStoreClipSaver: MediaStoreClipSaver by lazy {
+        MediaStoreClipSaver(appContext)
+    }
+
+    val clipCaptureEngine: ClipCaptureEngine by lazy {
+        ClipCaptureEngine(
+            context = appContext,
+            settingsRepository = settingsRepository,
+            clipHistoryRepository = clipHistoryRepository,
+            mediaStoreClipSaver = mediaStoreClipSaver,
+            imouOpenApiClient = imouOpenApiClient
+        )
+    }
+
+    val captureScheduler: CaptureScheduler by lazy {
+        CaptureScheduler(appContext)
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ImouFlow AI",
+  "description": "AI integrations and automated video capture, SD card sync, and time-scoped anti-theft protection for Imou IPC-A22EP-L cameras.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

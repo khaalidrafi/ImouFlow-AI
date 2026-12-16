@@ -1,0 +1,385 @@
+package com.example.ui
+
+import android.app.Application
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.work.WorkInfo
+import com.example.ImouClipSyncApp
+import com.example.data.local.ClipHistoryEntity
+import com.example.guard.AiGuardForegroundService
+import com.example.guard.GuardRuntimeBus
+import com.example.guard.GuardWindowEvaluator
+import com.example.media.ClipCaptureEngine
+import com.example.model.CameraSettings
+import com.example.model.GuardConfig
+import com.example.model.GuardRuntimeStatus
+import com.example.model.GuardWindowMode
+import com.example.model.QuotaAndAiState
+import com.example.model.RoutingMode
+import com.example.model.ScheduleInterval
+import com.example.model.SdRecordSegment
+import com.example.work.CaptureWorker
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.time.Duration
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
+import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+
+sealed interface ActionFeedbackState {
+    data object Idle : ActionFeedbackState
+    data class Working(val message: String) : ActionFeedbackState
+    data class Success(val message: String) : ActionFeedbackState
+    data class Error(val message: String) : ActionFeedbackState
+}
+
+sealed interface SdQueryState {
+    data object Idle : SdQueryState
+    data object Loading : SdQueryState
+    data class Success(val segments: List<SdRecordSegment>) : SdQueryState
+    data class Error(val message: String) : SdQueryState
+}
+
+sealed interface LivePreviewState {
+    data object Inactive : LivePreviewState
+    data object Connecting : LivePreviewState
+    data class Active(val streamUrl: String, val isRtsp: Boolean, val label: String) : LivePreviewState
+    data class Error(val message: String) : LivePreviewState
+}
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val container = (application as ImouClipSyncApp).container
+    private val settingsRepo = container.settingsRepository
+    private val historyRepo = container.clipHistoryRepository
+    private val captureEngine = container.clipCaptureEngine
+    private val imouApi = container.imouOpenApiClient
+    private val scheduler = container.captureScheduler
+
+    val cameraSettings: StateFlow<CameraSettings> = settingsRepo.cameraSettings
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CameraSettings())
+
+    val guardConfig: StateFlow<GuardConfig> = settingsRepo.guardConfig
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GuardConfig())
+
+    val quotaAndAiState: StateFlow<QuotaAndAiState> = settingsRepo.quotaAndAiState
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), QuotaAndAiState())
+
+    val guardRuntimeStatus: StateFlow<GuardRuntimeStatus> = GuardRuntimeBus.status
+
+    val clipHistory: StateFlow<List<ClipHistoryEntity>> = historyRepo.clips
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _captureFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
+    val captureFeedback: StateFlow<ActionFeedbackState> = _captureFeedback.asStateFlow()
+
+    private val _sdQueryState = MutableStateFlow<SdQueryState>(SdQueryState.Idle)
+    val sdQueryState: StateFlow<SdQueryState> = _sdQueryState.asStateFlow()
+
+    private val _sdDownloadFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
+    val sdDownloadFeedback: StateFlow<ActionFeedbackState> = _sdDownloadFeedback.asStateFlow()
+
+    private val _settingsTestFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
+    val settingsTestFeedback: StateFlow<ActionFeedbackState> = _settingsTestFeedback.asStateFlow()
+
+    private val _livePreviewState = MutableStateFlow<LivePreviewState>(LivePreviewState.Inactive)
+    val livePreviewState: StateFlow<LivePreviewState> = _livePreviewState.asStateFlow()
+
+    private var captureWorkObserverJob: Job? = null
+
+    fun triggerCaptureNow() {
+        val workId = scheduler.triggerCaptureNow()
+        _captureFeedback.value = ActionFeedbackState.Working("Capturing clip to DCIM/ImouClips...")
+        captureWorkObserverJob?.cancel()
+        captureWorkObserverJob = viewModelScope.launch {
+            scheduler.observeWorkInfo(workId).collect { info ->
+                when (info?.state) {
+                    WorkInfo.State.SUCCEEDED -> {
+                        val file = info.outputData.getString(CaptureWorker.KEY_FILENAME) ?: "clip.mp4"
+                        val mode = info.outputData.getString(CaptureWorker.KEY_SOURCE_MODE) ?: "Capture"
+                        _captureFeedback.value = ActionFeedbackState.Success("Saved $file ($mode) to DCIM/ImouClips")
+                    }
+                    WorkInfo.State.FAILED -> {
+                        val err = info.outputData.getString(CaptureWorker.KEY_ERROR_MSG) ?: "Capture failed."
+                        _captureFeedback.value = ActionFeedbackState.Error(err)
+                    }
+                    WorkInfo.State.CANCELLED -> {
+                        _captureFeedback.value = ActionFeedbackState.Idle
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    fun clearCaptureFeedback() {
+        _captureFeedback.value = ActionFeedbackState.Idle
+    }
+
+    fun updateClipDuration(seconds: Int) {
+        viewModelScope.launch {
+            settingsRepo.updateCameraSettings { it.copy(clipDurationSec = seconds.coerceIn(5, 30)) }
+        }
+    }
+
+    fun updateRoutingMode(mode: RoutingMode) {
+        viewModelScope.launch {
+            settingsRepo.updateCameraSettings { it.copy(routingMode = mode) }
+        }
+    }
+
+    fun updateScheduleInterval(interval: ScheduleInterval) {
+        viewModelScope.launch {
+            settingsRepo.updateCameraSettings { it.copy(scheduleInterval = interval) }
+            scheduler.applySchedule(interval)
+        }
+    }
+
+    fun startLivePreview() {
+        viewModelScope.launch {
+            _livePreviewState.value = LivePreviewState.Connecting
+            try {
+                val settings = settingsRepo.getCameraSettingsOnce()
+                when (settings.routingMode) {
+                    RoutingMode.RTSP_ONLY -> {
+                        requireRtspConfigured(settings)
+                        val url = ClipCaptureEngine.buildLiveRtspUrl(settings)
+                        _livePreviewState.value = LivePreviewState.Active(url, true, "RTSP TCP (0 MB Quota)")
+                    }
+                    RoutingMode.CLOUD_API_ONLY -> {
+                        val hls = imouApi.getLiveHlsUrl(settings)
+                        _livePreviewState.value = LivePreviewState.Active(hls, false, "Imou Cloud HLS")
+                    }
+                    RoutingMode.AUTO -> {
+                        if (settings.cameraIp.isNotBlank() && settings.safetyCode.isNotBlank()) {
+                            val reachable = probeTcpPort(settings.cameraIp, settings.rtspPort)
+                            if (reachable) {
+                                val url = ClipCaptureEngine.buildLiveRtspUrl(settings)
+                                _livePreviewState.value = LivePreviewState.Active(url, true, "Auto -> RTSP TCP")
+                                return@launch
+                            }
+                        }
+                        if (settings.appId.isNotBlank() && settings.appSecret.isNotBlank() && settings.deviceId.isNotBlank()) {
+                            val hls = imouApi.getLiveHlsUrl(settings)
+                            _livePreviewState.value = LivePreviewState.Active(hls, false, "Auto -> Cloud HLS")
+                        } else {
+                            _livePreviewState.value = LivePreviewState.Error(
+                                "Camera RTSP unreachable and Cloud API credentials not configured."
+                            )
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _livePreviewState.value = LivePreviewState.Error(e.localizedMessage ?: "Preview failed")
+            }
+        }
+    }
+
+    fun stopLivePreview() {
+        _livePreviewState.value = LivePreviewState.Inactive
+    }
+
+    fun downloadSdSegment(
+        date: LocalDate,
+        startHour: Int,
+        startMin: Int,
+        endHour: Int,
+        endMin: Int
+    ) {
+        viewModelScope.launch {
+            _sdDownloadFeedback.value = ActionFeedbackState.Working("Pulling SD playback via RTSP TCP...")
+            try {
+                val settings = settingsRepo.getCameraSettingsOnce()
+                val startDt = LocalDateTime.of(date, LocalTime.of(startHour, startMin, 0))
+                var endDt = LocalDateTime.of(date, LocalTime.of(endHour, endMin, 0))
+                if (!endDt.isAfter(startDt)) {
+                    endDt = endDt.plusDays(1)
+                }
+                val durationSec = Duration.between(startDt, endDt).seconds.toInt().coerceIn(5, 600)
+                val fmt = DateTimeFormatter.ofPattern("yyyy_MM_dd_HH_mm_ss", Locale.US)
+                val outcome = captureEngine.captureSdPlaybackSegment(
+                    settings = settings,
+                    startTimeParam = startDt.format(fmt),
+                    endTimeParam = endDt.format(fmt),
+                    estimatedDurationSec = durationSec
+                )
+                _sdDownloadFeedback.value = ActionFeedbackState.Success(
+                    "Saved ${outcome.filename} (${formatBytes(outcome.sizeBytes)}) to DCIM/ImouClips"
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "SD playback download failed", e)
+                _sdDownloadFeedback.value = ActionFeedbackState.Error(e.localizedMessage ?: "SD download failed")
+            }
+        }
+    }
+
+    fun queryCloudSdRecords(
+        date: LocalDate,
+        startHour: Int,
+        startMin: Int,
+        endHour: Int,
+        endMin: Int
+    ) {
+        viewModelScope.launch {
+            _sdQueryState.value = SdQueryState.Loading
+            try {
+                val settings = settingsRepo.getCameraSettingsOnce()
+                val startDt = LocalDateTime.of(date, LocalTime.of(startHour, startMin, 0))
+                var endDt = LocalDateTime.of(date, LocalTime.of(endHour, endMin, 0))
+                if (!endDt.isAfter(startDt)) {
+                    endDt = endDt.plusDays(1)
+                }
+                val fmt = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.US)
+                val records = imouApi.queryLocalRecords(
+                    settings = settings,
+                    beginTime = startDt.format(fmt),
+                    endTime = endDt.format(fmt)
+                )
+                _sdQueryState.value = SdQueryState.Success(records)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _sdQueryState.value = SdQueryState.Error(e.localizedMessage ?: "Cloud record query failed")
+            }
+        }
+    }
+
+    fun updateGuardConfig(transform: (GuardConfig) -> GuardConfig) {
+        viewModelScope.launch {
+            settingsRepo.updateGuardConfig(transform)
+        }
+    }
+
+    fun armGuard() {
+        viewModelScope.launch {
+            val current = settingsRepo.getGuardConfigOnce()
+            val now = System.currentTimeMillis()
+            val targetMs = when (current.windowMode) {
+                GuardWindowMode.COUNTDOWN -> now + (current.countdownMinutes * 60_000L)
+                GuardWindowMode.UNTIL_CLOCK_TIME -> GuardWindowEvaluator.computeUntilEpochMs(current.untilMinuteOfDay, now)
+                else -> 0L
+            }
+            settingsRepo.updateGuardConfig {
+                it.copy(armed = true, activeUntilEpochMs = targetMs)
+            }
+            AiGuardForegroundService.start(getApplication())
+        }
+    }
+
+    fun stopGuardNow() {
+        viewModelScope.launch {
+            settingsRepo.updateGuardConfig { it.copy(armed = false, activeUntilEpochMs = 0L) }
+            AiGuardForegroundService.stop(getApplication())
+        }
+    }
+
+    fun silenceAlarm() {
+        AiGuardForegroundService.silenceAlarm(getApplication())
+    }
+
+    fun saveCameraSettings(updated: CameraSettings) {
+        viewModelScope.launch {
+            settingsRepo.updateCameraSettings { updated }
+            _settingsTestFeedback.value = ActionFeedbackState.Success("Camera & Cloud settings saved.")
+        }
+    }
+
+    fun testRtspConnection(settings: CameraSettings) {
+        viewModelScope.launch {
+            _settingsTestFeedback.value = ActionFeedbackState.Working("Probing ${settings.cameraIp}:${settings.rtspPort}...")
+            try {
+                requireRtspConfigured(settings)
+                val reachable = probeTcpPort(settings.cameraIp, settings.rtspPort)
+                if (reachable) {
+                    _settingsTestFeedback.value = ActionFeedbackState.Success(
+                        "TCP connection to ${settings.cameraIp}:${settings.rtspPort} succeeded!"
+                    )
+                } else {
+                    _settingsTestFeedback.value = ActionFeedbackState.Error(
+                        "Cannot reach ${settings.cameraIp}:${settings.rtspPort}. Verify phone is on same LAN."
+                    )
+                }
+            } catch (e: Exception) {
+                _settingsTestFeedback.value = ActionFeedbackState.Error(e.localizedMessage ?: "RTSP test failed")
+            }
+        }
+    }
+
+    fun testCloudApiAuth(settings: CameraSettings) {
+        viewModelScope.launch {
+            _settingsTestFeedback.value = ActionFeedbackState.Working("Authenticating with Imou Open Platform...")
+            try {
+                settingsRepo.updateCameraSettings { settings }
+                val token = imouApi.fetchAccessToken(settings, forceRefresh = true)
+                _settingsTestFeedback.value = ActionFeedbackState.Success(
+                    "Imou accessToken verified (${token.take(10)}...)."
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _settingsTestFeedback.value = ActionFeedbackState.Error(e.localizedMessage ?: "Imou API auth failed")
+            }
+        }
+    }
+
+    fun resetMonthlyQuota() {
+        viewModelScope.launch {
+            settingsRepo.resetCloudQuota()
+            _settingsTestFeedback.value = ActionFeedbackState.Success("Monthly Cloud MB quota counter reset to 0 MB.")
+        }
+    }
+
+    fun resetTier1Cooldown() {
+        viewModelScope.launch {
+            settingsRepo.setTier1CooldownUntil(0L)
+            _settingsTestFeedback.value = ActionFeedbackState.Success("Gemini 4 Hydrogen Tier 1 re-enabled.")
+        }
+    }
+
+    fun deleteClipRecord(id: Long) {
+        viewModelScope.launch {
+            historyRepo.deleteClip(id)
+        }
+    }
+
+    private fun requireRtspConfigured(settings: CameraSettings) {
+        if (settings.cameraIp.isBlank() || settings.safetyCode.isBlank()) {
+            throw IllegalArgumentException("Camera IP and Safety Code are required.")
+        }
+    }
+
+    private suspend fun probeTcpPort(host: String, port: Int): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            Socket().use { socket ->
+                socket.connect(InetSocketAddress(host.trim(), port), 3_000)
+                true
+            }
+        }.getOrDefault(false)
+    }
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes <= 0L) return "0 KB"
+    val mb = bytes / (1024.0 * 1024.0)
+    return if (mb >= 1.0) {
+        String.format(Locale.US, "%.2f MB", mb)
+    } else {
+        String.format(Locale.US, "%d KB", (bytes / 1024L).coerceAtLeast(1L))
+    }
+}
