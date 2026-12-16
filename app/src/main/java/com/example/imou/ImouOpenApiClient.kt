@@ -1,10 +1,13 @@
 package com.example.imou
 
 import com.example.data.local.SettingsRepository
+import com.example.guard.CostEngineeringEngine
+import com.example.guard.ImouStreamPlan
 import com.example.model.CameraSettings
 import com.example.model.SdRecordSegment
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -24,6 +27,11 @@ import okhttp3.RequestBody.Companion.toRequestBody
 
 class ImouApiException(message: String, val code: String? = null) : Exception(message)
 
+private data class CachedHlsEntry(
+    val url: String,
+    val expiresAtEpochMs: Long
+)
+
 class ImouOpenApiClient(
     private val settingsRepository: SettingsRepository
 ) {
@@ -35,6 +43,7 @@ class ImouOpenApiClient(
         .build()
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+    private val hlsUrlCache = ConcurrentHashMap<String, CachedHlsEntry>()
 
     companion object {
         fun computeSignature(time: Long, nonce: String, appSecret: String): String {
@@ -42,6 +51,10 @@ class ImouOpenApiClient(
             val digest = MessageDigest.getInstance("MD5").digest(raw.toByteArray(Charsets.UTF_8))
             return digest.joinToString("") { "%02x".format(it) }.lowercase()
         }
+    }
+
+    fun clearHlsCache() {
+        hlsUrlCache.clear()
     }
 
     suspend fun fetchAccessToken(settings: CameraSettings, forceRefresh: Boolean = false): String {
@@ -74,18 +87,35 @@ class ImouOpenApiClient(
         if (settings.deviceId.isBlank()) {
             throw ImouApiException("Imou Device Serial (deviceId) is required in Settings.")
         }
+
+        val quota = settingsRepository.getQuotaAndAiOnce()
+        val streamPlan = when (val plan = CostEngineeringEngine.resolveImouCloudStreamPlan(settings, quota)) {
+            is ImouStreamPlan.BlockedByQuota -> throw ImouApiException(plan.reason, code = "QUOTA_CAP")
+            is ImouStreamPlan.Allowed -> plan
+        }
+
+        val effectiveStreamId = streamPlan.effectiveStreamId
+        val cacheKey = "${settings.deviceId.trim()}_${settings.channelId.ifBlank { "0" }}_$effectiveStreamId"
+        val cacheTtlMs = settings.hlsUrlCacheMinutes.coerceIn(0, 30) * 60_000L
+        val now = System.currentTimeMillis()
+        if (cacheTtlMs > 0L) {
+            val cached = hlsUrlCache[cacheKey]
+            if (cached != null && cached.expiresAtEpochMs > now) {
+                return cached.url
+            }
+        }
+
         val token = fetchAccessToken(settings)
         val liveParams = buildJsonObject {
             put("token", token)
             put("deviceId", settings.deviceId)
             put("channelId", settings.channelId.ifBlank { "0" })
-            put("streamId", settings.cloudStreamId)
+            put("streamId", effectiveStreamId)
         }
 
         val data = try {
             postSigned(settings.apiHost, "getLiveStreamInfo", settings.appId, settings.appSecret, liveParams)
         } catch (e: ImouApiException) {
-            // Unbound live stream codes on Imou Open Platform -> bindDeviceLive automatically
             if (e.code in setOf("LV1001", "OP1009", "SN1001", "20001") ||
                 e.message.orEmpty().contains("not bound", ignoreCase = true) ||
                 e.message.orEmpty().contains("no live", ignoreCase = true)
@@ -99,7 +129,7 @@ class ImouOpenApiClient(
                         put("token", token)
                         put("deviceId", settings.deviceId)
                         put("channelId", settings.channelId.ifBlank { "0" })
-                        put("streamId", settings.cloudStreamId)
+                        put("streamId", effectiveStreamId)
                     }
                 )
             } else {
@@ -107,23 +137,26 @@ class ImouOpenApiClient(
             }
         }
 
-        extractHlsUrl(data)?.let { return it }
+        val resolvedUrl = extractHlsUrl(data) ?: run {
+            val boundData = postSigned(
+                settings.apiHost,
+                "bindDeviceLive",
+                settings.appId,
+                settings.appSecret,
+                buildJsonObject {
+                    put("token", token)
+                    put("deviceId", settings.deviceId)
+                    put("channelId", settings.channelId.ifBlank { "0" })
+                    put("streamId", effectiveStreamId)
+                }
+            )
+            extractHlsUrl(boundData)
+        } ?: throw ImouApiException("No HLS (.m3u8) URL returned for streamId=$effectiveStreamId.")
 
-        // Fallback attempt via bindDeviceLive if streams array was empty
-        val boundData = postSigned(
-            settings.apiHost,
-            "bindDeviceLive",
-            settings.appId,
-            settings.appSecret,
-            buildJsonObject {
-                put("token", token)
-                put("deviceId", settings.deviceId)
-                put("channelId", settings.channelId.ifBlank { "0" })
-                put("streamId", settings.cloudStreamId)
-            }
-        )
-        return extractHlsUrl(boundData)
-            ?: throw ImouApiException("No HLS (.m3u8) URL returned for streamId=${settings.cloudStreamId}.")
+        if (cacheTtlMs > 0L) {
+            hlsUrlCache[cacheKey] = CachedHlsEntry(resolvedUrl, now + cacheTtlMs)
+        }
+        return resolvedUrl
     }
 
     suspend fun queryLocalRecords(

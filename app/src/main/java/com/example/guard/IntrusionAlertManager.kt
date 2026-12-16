@@ -68,17 +68,27 @@ class IntrusionAlertManager(private val context: Context) {
         summary: String,
         tierLabel: String,
         playAlarm: Boolean,
+        alarmDurationSec: Int,
+        alarmVolumePercent: Int,
+        vibrateEnabled: Boolean,
+        evidenceRecorded: Boolean,
         scope: CoroutineScope,
         onAlarmStateChanged: (Boolean) -> Unit
     ) {
-        postAlertNotification(summary, tierLabel)
-        vibratePulse()
+        postAlertNotification(summary, tierLabel, evidenceRecorded)
+        if (vibrateEnabled) {
+            vibratePulse()
+        }
         if (playAlarm) {
-            startAlarmSound(scope, onAlarmStateChanged)
+            startAlarmSound(alarmDurationSec, alarmVolumePercent, scope, onAlarmStateChanged)
         }
     }
 
-    private fun postAlertNotification(summary: String, tierLabel: String) {
+    private fun postAlertNotification(
+        summary: String,
+        tierLabel: String,
+        evidenceRecorded: Boolean
+    ) {
         val openIntent = PendingIntent.getActivity(
             context,
             10,
@@ -97,11 +107,12 @@ class IntrusionAlertManager(private val context: Context) {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val extraLine = if (evidenceRecorded) "\nCapturing MP4 evidence clip." else ""
         val notification = NotificationCompat.Builder(context, CHANNEL_INTRUSION_ALERT)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle("Intruder Alert • $tierLabel")
             .setContentText(summary)
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$summary\nSaving 15s MP4 evidence clip to DCIM/ImouClips."))
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$summary$extraLine"))
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setAutoCancel(true)
@@ -117,6 +128,8 @@ class IntrusionAlertManager(private val context: Context) {
     }
 
     private fun startAlarmSound(
+        durationSec: Int,
+        volumePercent: Int,
         scope: CoroutineScope,
         onAlarmStateChanged: (Boolean) -> Unit
     ) {
@@ -130,11 +143,9 @@ class IntrusionAlertManager(private val context: Context) {
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_ALARM)
-            val currentVol = audioManager.getStreamVolume(AudioManager.STREAM_ALARM)
-            if (currentVol < (maxVol * 0.7f).toInt()) {
-                runCatching {
-                    audioManager.setStreamVolume(AudioManager.STREAM_ALARM, (maxVol * 0.85f).toInt(), 0)
-                }
+            val targetVol = ((maxVol * volumePercent.coerceIn(10, 100)) / 100f).toInt().coerceAtLeast(1)
+            runCatching {
+                audioManager.setStreamVolume(AudioManager.STREAM_ALARM, targetVol, 0)
             }
 
             val player = MediaPlayer().apply {
@@ -153,7 +164,7 @@ class IntrusionAlertManager(private val context: Context) {
             onAlarmStateChanged(true)
 
             autoStopJob = scope.launch(Dispatchers.Main) {
-                delay(10_000L)
+                delay(durationSec.coerceIn(3, 30) * 1000L)
                 stopAlarmSound(onAlarmStateChanged)
             }
         } catch (e: Exception) {

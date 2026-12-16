@@ -8,14 +8,6 @@ enum class RoutingMode(val label: String, val description: String) {
     CLOUD_API_ONLY("Cloud API Only", "Imou Open Platform HLS stream")
 }
 
-enum class ScheduleInterval(val label: String, val minutes: Long) {
-    OFF("Off", 0L),
-    MIN_15("15 min", 15L),
-    MIN_30("30 min", 30L),
-    HOUR_1("1 hour", 60L),
-    HOUR_6("6 hours", 360L)
-}
-
 enum class GuardWindowMode(val label: String) {
     DAILY_WINDOW("Daily Window"),
     COUNTDOWN("Countdown"),
@@ -23,17 +15,33 @@ enum class GuardWindowMode(val label: String) {
     CONTINUOUS_24_7("24/7 Continuous")
 }
 
+enum class AiCostMode(val label: String, val description: String) {
+    ML_KIT_GATE_CLOUD_VERIFY(
+        "Cost-Smart (ML Kit -> Cloud)",
+        "Pixel motion gate + free on-device ML Kit first; only calls Cloud Gemini when a person or big motion spike triggers."
+    ),
+    ON_DEVICE_ONLY(
+        "Zero Cloud Cost (ML Kit Only)",
+        "100% free on-device motion gate + ML Kit Pose Detection; 0 Cloud Gemini API calls."
+    ),
+    CLOUD_ALWAYS(
+        "Cloud First (Active Frames)",
+        "Calls Cloud Gemini on every active frame past the motion gate (subject to daily cap)."
+    )
+}
+
 enum class AiTier(val badgeLabel: String) {
-    GEMINI_CLOUD("Cloud Multimodal: Gemini 4 Hydrogen"),
-    GEMINI_FALLBACK_CLOUD("Cloud Multimodal: Gemini Flash"),
-    MLKIT_ON_DEVICE("On-Device Fallback: ML Kit"),
+    MOTION_SKIPPED("Motion Gate: Static ($0)"),
+    MLKIT_ON_DEVICE("On-Device: ML Kit ($0)"),
+    GEMINI_CLOUD("Cloud Verify: Gemini"),
+    GEMINI_FALLBACK_CLOUD("Cloud Fallback: Flash-Lite"),
     STANDBY("Standby")
 }
 
 enum class GuardMonitorState(val label: String) {
     STOPPED("Disarmed"),
     STANDBY_OUTSIDE_WINDOW("Standby (Outside Window)"),
-    CONNECTING("Connecting RTSP Sub-stream"),
+    CONNECTING("Connecting RTSP"),
     MONITORING("Active Monitoring"),
     RECONNECTING("Reconnecting (Backoff)"),
     ALERT_TRIGGERED("Intruder Alert!")
@@ -43,17 +51,30 @@ enum class GuardMonitorState(val label: String) {
 data class CameraSettings(
     val cameraIp: String = "192.168.1.100",
     val rtspPort: Int = 554,
+    val rtspUsername: String = "admin",
     val safetyCode: String = "",
     val streamSubtype: Int = 0, // 0 = HD Main, 1 = SD Sub
+    val forceRtpTcp: Boolean = true,
+    val rtspTimeoutSec: Int = 12,
     val clipDurationSec: Int = 15,
+    val dcimSubfolder: String = "ImouClips",
+    val liveFilePrefix: String = "LIVE",
+    val autoFilePrefix: String = "AUTO",
+    val sdFilePrefix: String = "SD",
+    val intruderFilePrefix: String = "INTRUDER",
     val routingMode: RoutingMode = RoutingMode.AUTO,
-    val scheduleInterval: ScheduleInterval = ScheduleInterval.OFF,
+    val scheduleIntervalMinutes: Long = 0L, // 0 = Off, >= 15 = custom minutes
+    val scheduleWifiOnly: Boolean = false,
     val apiHost: String = "https://openapi-sg.easy4ip.com/openapi",
     val appId: String = "",
     val appSecret: String = "",
     val deviceId: String = "",
     val channelId: String = "0",
-    val cloudStreamId: Int = 1 // 1 = SD default, 0 = HD
+    val cloudStreamId: Int = 1, // 1 = SD default, 0 = HD
+    val cloudMonthlyLimitMb: Double = 2048.0,
+    val enforceCloudQuotaCap: Boolean = true,
+    val autoDowngradeSdAtPct: Int = 80,
+    val hlsUrlCacheMinutes: Int = 5
 )
 
 @Serializable
@@ -65,10 +86,39 @@ data class GuardConfig(
     val countdownMinutes: Int = 60,
     val untilMinuteOfDay: Int = 7 * 60,  // 07:00
     val activeUntilEpochMs: Long = 0L,
+    val guardRtspSubtype: Int = 1,       // 1 = SD sub-stream default (0 MB quota)
     val sampleIntervalMs: Long = 1500L,
     val cooldownSec: Int = 60,
     val alarmEnabled: Boolean = true,
-    val cloudAiFirst: Boolean = true
+    val alarmDurationSec: Int = 10,
+    val alarmVolumePercent: Int = 85,
+    val vibrateEnabled: Boolean = true,
+    val autoRecordEvidence: Boolean = true,
+    val evidenceDurationSec: Int = 15,
+    val maxReconnectBackoffSec: Int = 30,
+    val aiCostMode: AiCostMode = AiCostMode.ML_KIT_GATE_CLOUD_VERIFY,
+    val motionGateEnabled: Boolean = true,
+    val motionThresholdPct: Float = 2.5f,
+    val staticHeartbeatSec: Int = 60,
+    val maxCloudCallsPerDay: Int = 150,
+    val minCloudVerifyIntervalSec: Int = 15,
+    val cloudImageMaxDimPx: Int = 512,
+    val primaryCloudModel: String = "gemini-3.5-flash-lite",
+    val customAiPrompt: String =
+        "Inspect this security frame for any person or suspicious activity (intrusion, loitering, tampering). Ignore pets, insects, and shadows.",
+    val tier1CooldownMinutes: Int = 10,
+    val mlKitConfidenceThreshold: Float = 0.60f,
+    val mlKitMinLandmarks: Int = 2
+)
+
+@Serializable
+data class PhotosSyncConfig(
+    val autoUploadEnabled: Boolean = false,
+    val deleteLocalAfterUpload: Boolean = false,
+    val albumTitle: String = "ImouFlow AI Clips",
+    val cachedAlbumId: String = "",
+    val cachedAlbumTitle: String = "",
+    val uploadWifiOnly: Boolean = false
 )
 
 @Serializable
@@ -80,6 +130,10 @@ data class QuotaAndAiState(
     val tokenExpireEpochMs: Long = 0L,
     val aiDateKey: String = "",
     val aiCallsToday: Int = 0,
+    val aiCallsSavedToday: Int = 0,
+    val motionSkippedToday: Int = 0,
+    val mlKitClearedToday: Int = 0,
+    val lastCloudVerifyEpochMs: Long = 0L,
     val tier1CooldownUntilMs: Long = 0L
 )
 
@@ -98,6 +152,10 @@ data class GuardRuntimeStatus(
     val lastSummary: String = "Guard is disarmed.",
     val lastCheckTimestampMs: Long = 0L,
     val framesAnalyzedSession: Int = 0,
+    val framesSkippedStaticSession: Int = 0,
+    val framesClearedLocalSession: Int = 0,
+    val cloudCallsSession: Int = 0,
+    val lastMotionPct: Float = 0f,
     val reconnectAttempt: Int = 0,
     val isAlarmRinging: Boolean = false,
     val remainingCooldownSec: Int = 0,

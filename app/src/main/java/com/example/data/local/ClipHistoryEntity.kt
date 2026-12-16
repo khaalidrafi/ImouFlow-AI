@@ -14,5 +14,9 @@ data class ClipHistoryEntity(
     val durationSec: Int,
     val summary: String,
     val suspicious: Boolean,
+    val uploadedToPhotos: Boolean = false,
+    val photosMediaId: String = "",
+    val photosProductUrl: String = "",
+    val localDeleted: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis()
 )

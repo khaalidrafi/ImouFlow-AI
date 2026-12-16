@@ -22,6 +22,8 @@ import com.example.MainActivity
 import com.example.R
 import com.example.media.ClipCaptureEngine
 import com.example.model.AiTier
+import com.example.model.CameraSettings
+import com.example.model.GuardConfig
 import com.example.model.GuardMonitorState
 import com.example.model.GuardRuntimeStatus
 import kotlinx.coroutines.CancellationException
@@ -93,6 +95,7 @@ class AiGuardForegroundService : Service() {
     private var reconnectAttempt = 0
     private var lastAlertEpochMs = 0L
     private var evidenceCaptureInFlight = false
+    private var activeStreamSubtype: Int = 1
 
     override fun onCreate() {
         super.onCreate()
@@ -116,6 +119,7 @@ class AiGuardForegroundService : Service() {
             else -> {
                 promoteToForeground("Arming AI Guard...")
                 if (monitorLoopJob?.isActive != true) {
+                    aiAnalyzer.resetSessionMotionBaseline()
                     startMonitorLoop()
                 }
             }
@@ -186,6 +190,7 @@ class AiGuardForegroundService : Service() {
 
                 if (!eval.isActiveNow) {
                     releaseStream()
+                    aiAnalyzer.resetSessionMotionBaseline()
                     GuardRuntimeBus.update {
                         it.copy(
                             monitorState = GuardMonitorState.STANDBY_OUTSIDE_WINDOW,
@@ -199,7 +204,6 @@ class AiGuardForegroundService : Service() {
                     continue
                 }
 
-                // Inside active time scope -> ensure Local RTSP sub-stream (subtype = 1) is open
                 if (cameraSettings.cameraIp.isBlank() || cameraSettings.safetyCode.isBlank()) {
                     releaseStream()
                     GuardRuntimeBus.update {
@@ -213,8 +217,8 @@ class AiGuardForegroundService : Service() {
                     continue
                 }
 
-                if (exoPlayer == null) {
-                    ensureRtspSubStreamStarted(cameraSettings)
+                if (exoPlayer == null || activeStreamSubtype != guardConfig.guardRtspSubtype) {
+                    ensureRtspStreamStarted(cameraSettings, guardConfig)
                     delay(1_200L)
                 }
 
@@ -236,19 +240,23 @@ class AiGuardForegroundService : Service() {
                     continue
                 }
 
-                // Sample 1 frame every sampleIntervalMs (1–2s)
                 val bitmap = withContext(Dispatchers.Default) {
                     frameGrabber?.grabLatestBitmap()
                 }
                 if (bitmap != null) {
                     try {
                         val result = withContext(Dispatchers.IO) {
-                            aiAnalyzer.analyzeFrame(bitmap, guardConfig.cloudAiFirst)
+                            aiAnalyzer.analyzeFrame(bitmap, guardConfig)
                         }
                         val checkTime = System.currentTimeMillis()
                         val cdRemain = ((guardConfig.cooldownSec * 1000L - (checkTime - lastAlertEpochMs)) / 1000L)
                             .toInt()
                             .coerceAtLeast(0)
+
+                        val isCloudCall = result.tierUsed == AiTier.GEMINI_CLOUD ||
+                            result.tierUsed == AiTier.GEMINI_FALLBACK_CLOUD
+                        val isMotionSkipped = result.tierUsed == AiTier.MOTION_SKIPPED
+                        val isMlKitCleared = result.tierUsed == AiTier.MLKIT_ON_DEVICE && !result.suspicious
 
                         GuardRuntimeBus.update {
                             it.copy(
@@ -261,6 +269,10 @@ class AiGuardForegroundService : Service() {
                                 lastSummary = result.summary,
                                 lastCheckTimestampMs = checkTime,
                                 framesAnalyzedSession = it.framesAnalyzedSession + 1,
+                                framesSkippedStaticSession = it.framesSkippedStaticSession + if (isMotionSkipped) 1 else 0,
+                                framesClearedLocalSession = it.framesClearedLocalSession + if (isMlKitCleared) 1 else 0,
+                                cloudCallsSession = it.cloudCallsSession + if (isCloudCall) 1 else 0,
+                                lastMotionPct = result.motionPct,
                                 reconnectAttempt = 0,
                                 remainingCooldownSec = cdRemain,
                                 windowStatusDetail = eval.statusDetail
@@ -274,17 +286,22 @@ class AiGuardForegroundService : Service() {
                                 summary = result.summary,
                                 tierLabel = result.tierUsed.badgeLabel,
                                 playAlarm = guardConfig.alarmEnabled,
+                                alarmDurationSec = guardConfig.alarmDurationSec,
+                                alarmVolumePercent = guardConfig.alarmVolumePercent,
+                                vibrateEnabled = guardConfig.vibrateEnabled,
+                                evidenceRecorded = guardConfig.autoRecordEvidence,
                                 scope = serviceScope
                             ) { ringing ->
                                 GuardRuntimeBus.update { it.copy(isAlarmRinging = ringing) }
                             }
 
-                            if (!evidenceCaptureInFlight) {
+                            if (guardConfig.autoRecordEvidence && !evidenceCaptureInFlight) {
                                 evidenceCaptureInFlight = true
                                 launch(Dispatchers.IO) {
                                     try {
                                         captureEngine.captureEvidenceClipRtsp(
                                             settings = cameraSettings,
+                                            durationSec = guardConfig.evidenceDurationSec,
                                             aiTierUsed = result.tierUsed.badgeLabel,
                                             summary = result.summary
                                         )
@@ -320,16 +337,19 @@ class AiGuardForegroundService : Service() {
     }
 
     @OptIn(UnstableApi::class)
-    private fun ensureRtspSubStreamStarted(cameraSettings: com.example.model.CameraSettings) {
+    private fun ensureRtspStreamStarted(
+        cameraSettings: CameraSettings,
+        guardConfig: GuardConfig
+    ) {
         releaseStream()
-        // Lock continuous AI Guard monitoring strictly to Local RTSP sub-stream (subtype=1)
-        val rtspSubUrl = ClipCaptureEngine.buildLiveRtspUrl(cameraSettings, subtypeOverride = 1)
+        activeStreamSubtype = guardConfig.guardRtspSubtype
+        val rtspUrl = ClipCaptureEngine.buildLiveRtspUrl(cameraSettings, subtypeOverride = activeStreamSubtype)
         val grabber = EglFrameGrabber(width = 640, height = 360).also { frameGrabber = it }
         val surface = grabber.getOrCreateSurface()
 
         val rtspFactory = RtspMediaSource.Factory()
-            .setForceUseRtpTcp(true)
-            .setTimeoutMs(10_000L)
+            .setForceUseRtpTcp(cameraSettings.forceRtpTcp)
+            .setTimeoutMs(cameraSettings.rtspTimeoutSec * 1000L)
 
         val player = ExoPlayer.Builder(this)
             .setMediaSourceFactory(rtspFactory)
@@ -345,10 +365,11 @@ class AiGuardForegroundService : Service() {
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                Log.w(TAG, "RTSP sub-stream drop: ${error.errorCodeName} (${error.message})")
+                Log.w(TAG, "RTSP guard stream drop: ${error.errorCodeName} (${error.message})")
                 reconnectAttempt++
-                val backoffMs = (2_000L * (1L shl (reconnectAttempt - 1).coerceAtMost(4)))
-                    .coerceAtMost(30_000L)
+                val maxBackoffMs = guardConfig.maxReconnectBackoffSec * 1000L
+                val backoffMs = (2_000L * (1L shl (reconnectAttempt - 1).coerceAtMost(5)))
+                    .coerceAtMost(maxBackoffMs)
                 GuardRuntimeBus.update {
                     it.copy(
                         monitorState = GuardMonitorState.RECONNECTING,
@@ -362,13 +383,13 @@ class AiGuardForegroundService : Service() {
                     val cfg = (applicationContext as ImouClipSyncApp).container.settingsRepository.getGuardConfigOnce()
                     val cam = (applicationContext as ImouClipSyncApp).container.settingsRepository.getCameraSettingsOnce()
                     if (cfg.armed && GuardWindowEvaluator.evaluate(cfg).isActiveNow && exoPlayer == null) {
-                        ensureRtspSubStreamStarted(cam)
+                        ensureRtspStreamStarted(cam, cfg)
                     }
                 }
             }
         })
 
-        player.setMediaItem(MediaItem.fromUri(rtspSubUrl))
+        player.setMediaItem(MediaItem.fromUri(rtspUrl))
         player.prepare()
         player.playWhenReady = true
         exoPlayer = player
@@ -392,6 +413,7 @@ class AiGuardForegroundService : Service() {
         monitorLoopJob = null
         alertManager.stopAlarmSound()
         releaseStream()
+        aiAnalyzer.resetSessionMotionBaseline()
         GuardRuntimeBus.reset()
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()

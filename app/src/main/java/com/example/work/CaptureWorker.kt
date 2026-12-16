@@ -16,6 +16,8 @@ class CaptureWorker(
         const val KEY_TRIGGER_TYPE = "trigger_type"
         const val KEY_FILENAME = "filename"
         const val KEY_SOURCE_MODE = "source_mode"
+        const val KEY_PHOTOS_UPLOADED = "photos_uploaded"
+        const val KEY_LOCAL_DELETED = "local_deleted"
         const val KEY_ERROR_MSG = "error_msg"
         private const val TAG = "CaptureWorker"
     }
@@ -24,11 +26,12 @@ class CaptureWorker(
         val app = applicationContext as? ImouClipSyncApp
             ?: return Result.failure(workDataOf(KEY_ERROR_MSG to "Application context unavailable."))
         val triggerType = inputData.getString(KEY_TRIGGER_TYPE) ?: "periodic"
+        val isManual = triggerType == "manual"
 
         return try {
             val outcome = app.container.clipCaptureEngine.captureLiveClip(
-                filenamePrefix = if (triggerType == "manual") "CAP" else "AUTO",
-                summary = if (triggerType == "manual") {
+                isAutoScheduled = !isManual,
+                summary = if (isManual) {
                     "Manual instant capture"
                 } else {
                     "Scheduled WorkManager auto-download"
@@ -37,13 +40,15 @@ class CaptureWorker(
             Result.success(
                 workDataOf(
                     KEY_FILENAME to outcome.filename,
-                    KEY_SOURCE_MODE to outcome.sourceMode
+                    KEY_SOURCE_MODE to outcome.sourceMode,
+                    KEY_PHOTOS_UPLOADED to outcome.photosUploaded,
+                    KEY_LOCAL_DELETED to outcome.localDeleted
                 )
             )
         } catch (e: Exception) {
             Log.e(TAG, "CaptureWorker failed ($triggerType)", e)
             val msg = e.localizedMessage ?: "Clip capture failed"
-            if (triggerType == "periodic" && runAttemptCount < 2) {
+            if (!isManual && runAttemptCount < 2) {
                 Result.retry()
             } else {
                 Result.failure(workDataOf(KEY_ERROR_MSG to msg))

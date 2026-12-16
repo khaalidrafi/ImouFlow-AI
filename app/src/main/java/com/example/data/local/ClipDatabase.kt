@@ -5,7 +5,7 @@ import androidx.room.Database
 import androidx.room.Room
 import androidx.room.RoomDatabase
 
-@Database(entities = [ClipHistoryEntity::class], version = 1, exportSchema = false)
+@Database(entities = [ClipHistoryEntity::class], version = 2, exportSchema = false)
 abstract class ClipDatabase : RoomDatabase() {
     abstract fun clipHistoryDao(): ClipHistoryDao
 
@@ -19,7 +19,10 @@ abstract class ClipDatabase : RoomDatabase() {
                     context.applicationContext,
                     ClipDatabase::class.java,
                     "imou_clip_sync.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

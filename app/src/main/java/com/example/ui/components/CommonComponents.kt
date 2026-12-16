@@ -242,14 +242,16 @@ fun FeedbackBanner(
 fun LiveStreamPlayerBox(
     streamUrl: String,
     isRtsp: Boolean,
+    forceRtpTcp: Boolean = true,
+    rtspTimeoutSec: Int = 12,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val player = remember(streamUrl, isRtsp) {
+    val player = remember(streamUrl, isRtsp, forceRtpTcp, rtspTimeoutSec) {
         val factory = if (isRtsp) {
             RtspMediaSource.Factory()
-                .setForceUseRtpTcp(true)
-                .setTimeoutMs(10_000L)
+                .setForceUseRtpTcp(forceRtpTcp)
+                .setTimeoutMs((rtspTimeoutSec * 1000L).coerceIn(5_000L, 30_000L))
         } else {
             HlsMediaSource.Factory(
                 DefaultHttpDataSource.Factory()

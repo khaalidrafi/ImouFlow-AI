@@ -25,14 +25,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.NotificationsActive
-import androidx.compose.material.icons.filled.Psychology
+import androidx.compose.material.icons.filled.Savings
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.VolumeOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -41,26 +43,28 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Slider
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TimePicker
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberTimePickerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.example.guard.GuardWindowEvaluator
@@ -70,8 +74,9 @@ import com.example.model.GuardMonitorState
 import com.example.model.GuardRuntimeStatus
 import com.example.model.GuardWindowMode
 import com.example.model.QuotaAndAiState
+import com.example.ui.components.GuardCustomizationCard
 import com.example.ui.components.StatusPillBadge
-import kotlin.math.roundToInt
+import java.util.Locale
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -111,6 +116,11 @@ fun AiGuardScreen(
     var editingStartTime by remember { mutableStateOf(false) }
     var editingEndTime by remember { mutableStateOf(false) }
     var editingUntilTime by remember { mutableStateOf(false) }
+    var customCountdownText by remember { mutableStateOf(guardConfig.countdownMinutes.toString()) }
+
+    LaunchedEffect(guardConfig.countdownMinutes) {
+        customCountdownText = guardConfig.countdownMinutes.toString()
+    }
 
     if (editingStartTime) {
         val state = rememberTimePickerState(
@@ -184,11 +194,13 @@ fun AiGuardScreen(
     val tierContainerColor = when (guardStatus.activeAiTier) {
         AiTier.GEMINI_CLOUD, AiTier.GEMINI_FALLBACK_CLOUD -> MaterialTheme.colorScheme.secondaryContainer
         AiTier.MLKIT_ON_DEVICE -> MaterialTheme.colorScheme.tertiaryContainer
+        AiTier.MOTION_SKIPPED -> MaterialTheme.colorScheme.primaryContainer
         AiTier.STANDBY -> MaterialTheme.colorScheme.surfaceVariant
     }
     val tierContentColor = when (guardStatus.activeAiTier) {
         AiTier.GEMINI_CLOUD, AiTier.GEMINI_FALLBACK_CLOUD -> MaterialTheme.colorScheme.onSecondaryContainer
         AiTier.MLKIT_ON_DEVICE -> MaterialTheme.colorScheme.onTertiaryContainer
+        AiTier.MOTION_SKIPPED -> MaterialTheme.colorScheme.onPrimaryContainer
         AiTier.STANDBY -> MaterialTheme.colorScheme.onSurfaceVariant
     }
 
@@ -196,12 +208,18 @@ fun AiGuardScreen(
         GuardWindowEvaluator.evaluate(guardConfig)
     }
 
+    val totalFramesEvaluatedToday = quotaState.aiCallsToday + quotaState.aiCallsSavedToday
+    val savedPct = if (totalFramesEvaluatedToday > 0) {
+        (quotaState.aiCallsSavedToday * 100f) / totalFramesEvaluatedToday.toFloat()
+    } else {
+        0f
+    }
+
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
         modifier = modifier.fillMaxSize()
     ) {
-        // Live Guard Status & Arm/Stop Card
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -255,7 +273,6 @@ fun AiGuardScreen(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-                    // Active AI Tier Badge + Daily Call Counter
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -269,7 +286,7 @@ fun AiGuardScreen(
                         )
                         Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Cloud calls today: ${quotaState.aiCallsToday}",
+                            text = "Cloud: ${quotaState.aiCallsToday}/${guardConfig.maxCloudCallsPerDay}",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -294,7 +311,7 @@ fun AiGuardScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Stream lock: Local RTSP subtype=1 (0 MB Cloud Quota) • Frames: ${guardStatus.framesAnalyzedSession}",
+                                text = "RTSP subtype=${guardConfig.guardRtspSubtype} (0 MB) • Frames: ${guardStatus.framesAnalyzedSession} • Static: ${guardStatus.framesSkippedStaticSession} • ML Kit: ${guardStatus.framesClearedLocalSession}",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -349,7 +366,11 @@ fun AiGuardScreen(
                                     .minimumInteractiveComponentSize()
                                     .testTag("silence_alarm_button")
                             ) {
-                                Icon(Icons.Default.VolumeOff, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    Icons.AutoMirrored.Filled.VolumeOff,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text("Silence")
                             }
@@ -359,7 +380,69 @@ fun AiGuardScreen(
             }
         }
 
-        // Time Scope Configuration
+        // Cost Engineering Telemetry Card
+        item {
+            val budgetRatio = (quotaState.aiCallsToday.toFloat() / guardConfig.maxCloudCallsPerDay.coerceAtLeast(1))
+                .coerceIn(0f, 1f)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)),
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f), MaterialTheme.shapes.medium)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Default.Savings, contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Cost Engineering Telemetry", style = MaterialTheme.typography.titleMedium)
+                        }
+                        StatusPillBadge(
+                            text = String.format(Locale.US, "%.0f%% Saved", savedPct),
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Daily Cloud AI Budget (${quotaState.aiCallsToday} / ${guardConfig.maxCloudCallsPerDay})",
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                        Text(
+                            text = "${quotaState.aiCallsSavedToday} calls saved today",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
+                    LinearProgressIndicator(
+                        progress = { budgetRatio },
+                        color = if (budgetRatio >= 0.85f) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary,
+                        trackColor = MaterialTheme.colorScheme.surface,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(7.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Skipped by Motion Gate: ${quotaState.motionSkippedToday} • Cleared by ML Kit ($0): ${quotaState.mlKitClearedToday} • Session Cloud: ${guardStatus.cloudCallsSession}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -423,7 +506,7 @@ fun AiGuardScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                listOf(30, 60, 120, 240, 480).forEach { mins ->
+                                listOf(15, 30, 60, 120, 240, 480).forEach { mins ->
                                     val label = if (mins < 60) "${mins}m" else "${mins / 60}h"
                                     FilterChip(
                                         selected = guardConfig.countdownMinutes == mins,
@@ -431,6 +514,32 @@ fun AiGuardScreen(
                                         label = { Text(label) },
                                         modifier = Modifier.testTag("guard_countdown_${mins}m")
                                     )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedTextField(
+                                    value = customCountdownText,
+                                    onValueChange = { customCountdownText = it.filter(Char::isDigit) },
+                                    label = { Text("Custom minutes (1..1440)") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("guard_custom_countdown_input")
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        val mins = customCountdownText.toIntOrNull()?.coerceIn(1, 1440) ?: 60
+                                        customCountdownText = mins.toString()
+                                        onUpdateGuardConfig { it.copy(countdownMinutes = mins) }
+                                    },
+                                    modifier = Modifier.minimumInteractiveComponentSize()
+                                ) {
+                                    Text("Set")
                                 }
                             }
                         }
@@ -457,122 +566,13 @@ fun AiGuardScreen(
             }
         }
 
-        // Two-Tier AI & Alert Parameters
         item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f), MaterialTheme.shapes.medium)
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Psychology,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Two-Tier AI & Alert Rules", style = MaterialTheme.typography.titleMedium)
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Burn Cloud Multimodal First", style = MaterialTheme.typography.labelLarge)
-                            Text(
-                                text = "Uses Gemini 4 Hydrogen via Firebase AI Logic; falls back instantly to on-device ML Kit Pose on 429/offline.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = guardConfig.cloudAiFirst,
-                            onCheckedChange = { checked ->
-                                onUpdateGuardConfig { it.copy(cloudAiFirst = checked) }
-                            },
-                            modifier = Modifier.testTag("cloud_ai_first_switch")
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(10.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Sound Loud Alarm (USAGE_ALARM)", style = MaterialTheme.typography.labelLarge)
-                            Text(
-                                text = "Triggers siren, high-priority notification, and saves 15s INTRUDER_*.mp4 clip.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = guardConfig.alarmEnabled,
-                            onCheckedChange = { checked ->
-                                onUpdateGuardConfig { it.copy(alarmEnabled = checked) }
-                            },
-                            modifier = Modifier.testTag("alarm_enabled_switch")
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Frame Sample Interval", style = MaterialTheme.typography.labelLarge)
-                        Text(
-                            text = "${guardConfig.sampleIntervalMs / 1000.0}s",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Slider(
-                        value = guardConfig.sampleIntervalMs.toFloat(),
-                        onValueChange = { ms ->
-                            val snapped = ((ms / 500f).roundToInt() * 500L).coerceIn(1000L, 3000L)
-                            onUpdateGuardConfig { it.copy(sampleIntervalMs = snapped) }
-                        },
-                        valueRange = 1000f..3000f,
-                        steps = 3,
-                        modifier = Modifier.testTag("sample_interval_slider")
-                    )
-
-                    Row(
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Alert Cooldown", style = MaterialTheme.typography.labelLarge)
-                        Text(
-                            text = "${guardConfig.cooldownSec}s",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Slider(
-                        value = guardConfig.cooldownSec.toFloat(),
-                        onValueChange = { sec ->
-                            val snapped = ((sec / 15f).roundToInt() * 15).coerceIn(15, 180)
-                            onUpdateGuardConfig { it.copy(cooldownSec = snapped) }
-                        },
-                        valueRange = 15f..180f,
-                        steps = 10,
-                        modifier = Modifier.testTag("alert_cooldown_slider")
-                    )
-                }
-            }
+            GuardCustomizationCard(
+                guardConfig = guardConfig,
+                onUpdateGuardConfig = onUpdateGuardConfig
+            )
         }
 
-        // Background Resilience: Battery Exemption & Notification Permission
         item {
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)),

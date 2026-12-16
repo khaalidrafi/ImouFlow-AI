@@ -3,6 +3,7 @@ package com.example.media
 import android.content.Context
 import android.net.Uri
 import android.os.Looper
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.Clock
@@ -25,6 +26,7 @@ import com.example.data.local.SettingsRepository
 import com.example.imou.ImouOpenApiClient
 import com.example.model.CameraSettings
 import com.example.model.RoutingMode
+import com.example.photos.GooglePhotosClient
 import java.io.File
 import java.net.URLEncoder
 import java.time.LocalDateTime
@@ -38,11 +40,14 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 data class CaptureOutcome(
+    val clipId: Long,
     val filename: String,
     val mediaStoreUri: String,
     val sourceMode: String,
     val sizeBytes: Long,
-    val durationSec: Int
+    val durationSec: Int,
+    val photosUploaded: Boolean = false,
+    val localDeleted: Boolean = false
 )
 
 class ClipCaptureEngine(
@@ -50,15 +55,18 @@ class ClipCaptureEngine(
     private val settingsRepository: SettingsRepository,
     private val clipHistoryRepository: ClipHistoryRepository,
     private val mediaStoreClipSaver: MediaStoreClipSaver,
-    private val imouOpenApiClient: ImouOpenApiClient
+    private val imouOpenApiClient: ImouOpenApiClient,
+    private val googlePhotosClient: GooglePhotosClient
 ) {
     companion object {
+        private const val TAG = "ClipCaptureEngine"
         private val FILE_TS_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss")
 
         fun buildLiveRtspUrl(settings: CameraSettings, subtypeOverride: Int? = null): String {
+            val encodedUser = URLEncoder.encode(settings.rtspUsername.ifBlank { "admin" }, "UTF-8")
             val encodedPass = URLEncoder.encode(settings.safetyCode, "UTF-8")
             val subtype = subtypeOverride ?: settings.streamSubtype
-            return "rtsp://admin:$encodedPass@${settings.cameraIp}:${settings.rtspPort}" +
+            return "rtsp://$encodedUser:$encodedPass@${settings.cameraIp}:${settings.rtspPort}" +
                 "/cam/realmonitor?channel=1&subtype=$subtype"
         }
 
@@ -68,23 +76,26 @@ class ClipCaptureEngine(
             endTimeParam: String,
             subtypeOverride: Int? = null
         ): String {
+            val encodedUser = URLEncoder.encode(settings.rtspUsername.ifBlank { "admin" }, "UTF-8")
             val encodedPass = URLEncoder.encode(settings.safetyCode, "UTF-8")
             val subtype = subtypeOverride ?: settings.streamSubtype
-            return "rtsp://admin:$encodedPass@${settings.cameraIp}:${settings.rtspPort}" +
+            return "rtsp://$encodedUser:$encodedPass@${settings.cameraIp}:${settings.rtspPort}" +
                 "/cam/playback?channel=1&subtype=$subtype&starttime=$startTimeParam&endtime=$endTimeParam"
         }
 
         fun buildMaskedRtspUrl(settings: CameraSettings, subtypeOverride: Int? = null): String {
+            val user = settings.rtspUsername.ifBlank { "admin" }
             val subtype = subtypeOverride ?: settings.streamSubtype
             val masked = if (settings.safetyCode.isBlank()) "<safety_code>" else "••••••"
-            return "rtsp://admin:$masked@${settings.cameraIp}:${settings.rtspPort}" +
+            return "rtsp://$user:$masked@${settings.cameraIp}:${settings.rtspPort}" +
                 "/cam/realmonitor?channel=1&subtype=$subtype"
         }
     }
 
     suspend fun captureLiveClip(
         settings: CameraSettings? = null,
-        filenamePrefix: String = "LIVE",
+        filenamePrefixOverride: String? = null,
+        isAutoScheduled: Boolean = false,
         aiTierUsed: String = "None",
         summary: String = "",
         suspicious: Boolean = false,
@@ -92,9 +103,11 @@ class ClipCaptureEngine(
         subtypeOverride: Int? = null
     ): CaptureOutcome {
         val activeSettings = settings ?: settingsRepository.getCameraSettingsOnce()
-        val durationSec = (durationOverrideSec ?: activeSettings.clipDurationSec).coerceIn(5, 30)
+        val durationSec = (durationOverrideSec ?: activeSettings.clipDurationSec).coerceIn(5, 120)
+        val prefix = filenamePrefixOverride
+            ?: if (isAutoScheduled) activeSettings.autoFilePrefix else activeSettings.liveFilePrefix
         val ts = LocalDateTime.now().format(FILE_TS_FORMATTER)
-        val filename = "${filenamePrefix}_$ts.mp4"
+        val filename = "${prefix}_$ts.mp4"
 
         return when (activeSettings.routingMode) {
             RoutingMode.RTSP_ONLY -> {
@@ -163,10 +176,9 @@ class ClipCaptureEngine(
         validateRtspSettings(settings)
         val url = buildPlaybackRtspUrl(settings, startTimeParam, endTimeParam)
         val safeStamp = startTimeParam.replace("_", "-").let { raw ->
-            // YYYY_MM_DD_HH_MM_SS -> YYYY-MM-DD_HH-MM-SS
             if (raw.length >= 19) "${raw.substring(0, 10)}_${raw.substring(11)}" else raw
         }
-        val filename = "SD_$safeStamp.mp4"
+        val filename = "${settings.sdFilePrefix}_$safeStamp.mp4"
         return captureFromRtsp(
             settings = settings,
             rtspUrl = url,
@@ -182,12 +194,13 @@ class ClipCaptureEngine(
 
     suspend fun captureEvidenceClipRtsp(
         settings: CameraSettings,
+        durationSec: Int,
         aiTierUsed: String,
         summary: String
     ): CaptureOutcome {
         validateRtspSettings(settings)
         val ts = LocalDateTime.now().format(FILE_TS_FORMATTER)
-        val filename = "INTRUDER_$ts.mp4"
+        val filename = "${settings.intruderFilePrefix}_$ts.mp4"
         val primaryUrl = buildLiveRtspUrl(settings, subtypeOverride = 0)
         return try {
             captureFromRtsp(
@@ -195,7 +208,7 @@ class ClipCaptureEngine(
                 rtspUrl = primaryUrl,
                 filename = filename,
                 sourceMode = "AI Guard Evidence",
-                durationSec = 15,
+                durationSec = durationSec.coerceIn(5, 30),
                 aiTierUsed = aiTierUsed,
                 summary = summary,
                 suspicious = true
@@ -208,7 +221,7 @@ class ClipCaptureEngine(
                 rtspUrl = subUrl,
                 filename = filename,
                 sourceMode = "AI Guard Evidence",
-                durationSec = 15,
+                durationSec = durationSec.coerceIn(5, 30),
                 aiTierUsed = aiTierUsed,
                 summary = summary,
                 suspicious = true
@@ -234,12 +247,14 @@ class ClipCaptureEngine(
             exportStreamToMp4(
                 streamUrl = rtspUrl,
                 isRtsp = true,
+                forceRtpTcp = settings.forceRtpTcp,
+                rtspTimeoutMs = settings.rtspTimeoutSec * 1000L,
                 durationSec = durationSec,
                 outputFile = tempFile,
                 applyClipping = applyClipping
             )
-            val saved = mediaStoreClipSaver.saveMp4ToDcim(tempFile, filename)
-            clipHistoryRepository.recordClip(
+            val saved = mediaStoreClipSaver.saveMp4ToDcim(tempFile, filename, settings.dcimSubfolder)
+            val clipId = clipHistoryRepository.recordClip(
                 ClipHistoryEntity(
                     filename = filename,
                     mediaStoreUri = saved.uriString,
@@ -251,12 +266,15 @@ class ClipCaptureEngine(
                     suspicious = suspicious
                 )
             )
-            return CaptureOutcome(
-                filename = filename,
-                mediaStoreUri = saved.uriString,
-                sourceMode = sourceMode,
-                sizeBytes = saved.sizeBytes,
-                durationSec = durationSec
+            return maybeAutoUploadToPhotos(
+                CaptureOutcome(
+                    clipId = clipId,
+                    filename = filename,
+                    mediaStoreUri = saved.uriString,
+                    sourceMode = sourceMode,
+                    sizeBytes = saved.sizeBytes,
+                    durationSec = durationSec
+                )
             )
         } finally {
             if (tempFile.exists()) tempFile.delete()
@@ -278,16 +296,17 @@ class ClipCaptureEngine(
             exportStreamToMp4(
                 streamUrl = hlsUrl,
                 isRtsp = false,
+                forceRtpTcp = settings.forceRtpTcp,
+                rtspTimeoutMs = settings.rtspTimeoutSec * 1000L,
                 durationSec = durationSec,
                 outputFile = tempFile,
                 applyClipping = true
             )
-            val saved = mediaStoreClipSaver.saveMp4ToDcim(tempFile, filename)
-            // Account for HLS container + segment transfer overhead (~1.12x)
+            val saved = mediaStoreClipSaver.saveMp4ToDcim(tempFile, filename, settings.dcimSubfolder)
             val estimatedTransferMb = (saved.sizeBytes * 1.12) / (1024.0 * 1024.0)
             settingsRepository.addCloudMbUsed(estimatedTransferMb)
 
-            clipHistoryRepository.recordClip(
+            val clipId = clipHistoryRepository.recordClip(
                 ClipHistoryEntity(
                     filename = filename,
                     mediaStoreUri = saved.uriString,
@@ -299,15 +318,35 @@ class ClipCaptureEngine(
                     suspicious = suspicious
                 )
             )
-            return CaptureOutcome(
-                filename = filename,
-                mediaStoreUri = saved.uriString,
-                sourceMode = "Cloud HLS",
-                sizeBytes = saved.sizeBytes,
-                durationSec = durationSec
+            return maybeAutoUploadToPhotos(
+                CaptureOutcome(
+                    clipId = clipId,
+                    filename = filename,
+                    mediaStoreUri = saved.uriString,
+                    sourceMode = "Cloud HLS",
+                    sizeBytes = saved.sizeBytes,
+                    durationSec = durationSec
+                )
             )
         } finally {
             if (tempFile.exists()) tempFile.delete()
+        }
+    }
+
+    private suspend fun maybeAutoUploadToPhotos(outcome: CaptureOutcome): CaptureOutcome {
+        val syncCfg = settingsRepository.getPhotosSyncConfigOnce()
+        if (!syncCfg.autoUploadEnabled) return outcome
+        return try {
+            val result = googlePhotosClient.uploadClipById(outcome.clipId)
+            outcome.copy(
+                photosUploaded = true,
+                localDeleted = result.localDeleteResult is LocalDeleteResult.Deleted
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Auto-upload to Google Photos skipped/failed: ${e.message}")
+            outcome
         }
     }
 
@@ -324,6 +363,8 @@ class ClipCaptureEngine(
     private suspend fun exportStreamToMp4(
         streamUrl: String,
         isRtsp: Boolean,
+        forceRtpTcp: Boolean,
+        rtspTimeoutMs: Long,
         durationSec: Int,
         outputFile: File,
         applyClipping: Boolean
@@ -334,8 +375,8 @@ class ClipCaptureEngine(
                 suspendCancellableCoroutine<Unit> { cont ->
                     val mediaSourceFactory: MediaSource.Factory = if (isRtsp) {
                         RtspMediaSource.Factory()
-                            .setForceUseRtpTcp(true)
-                            .setTimeoutMs(12_000L)
+                            .setForceUseRtpTcp(forceRtpTcp)
+                            .setTimeoutMs(rtspTimeoutMs)
                     } else {
                         val httpFactory = DefaultHttpDataSource.Factory()
                             .setConnectTimeoutMs(12_000)

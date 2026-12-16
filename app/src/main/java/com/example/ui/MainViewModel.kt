@@ -1,6 +1,8 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.Intent
+import android.content.IntentSender
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -11,14 +13,16 @@ import com.example.guard.AiGuardForegroundService
 import com.example.guard.GuardRuntimeBus
 import com.example.guard.GuardWindowEvaluator
 import com.example.media.ClipCaptureEngine
+import com.example.media.LocalDeleteResult
 import com.example.model.CameraSettings
 import com.example.model.GuardConfig
 import com.example.model.GuardRuntimeStatus
 import com.example.model.GuardWindowMode
+import com.example.model.PhotosSyncConfig
 import com.example.model.QuotaAndAiState
 import com.example.model.RoutingMode
-import com.example.model.ScheduleInterval
 import com.example.model.SdRecordSegment
+import com.example.photos.PhotosConsentRequiredException
 import com.example.work.CaptureWorker
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -60,6 +64,11 @@ sealed interface LivePreviewState {
     data class Error(val message: String) : LivePreviewState
 }
 
+private data class PendingPhotosUploadRequest(
+    val clipId: Long,
+    val deleteLocalAfter: Boolean?
+)
+
 class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val container = (application as ImouClipSyncApp).container
     private val settingsRepo = container.settingsRepository
@@ -67,12 +76,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val captureEngine = container.clipCaptureEngine
     private val imouApi = container.imouOpenApiClient
     private val scheduler = container.captureScheduler
+    private val photosClient = container.googlePhotosClient
+    private val mediaSaver = container.mediaStoreClipSaver
 
     val cameraSettings: StateFlow<CameraSettings> = settingsRepo.cameraSettings
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), CameraSettings())
 
     val guardConfig: StateFlow<GuardConfig> = settingsRepo.guardConfig
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), GuardConfig())
+
+    val photosSyncConfig: StateFlow<PhotosSyncConfig> = settingsRepo.photosSyncConfig
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), PhotosSyncConfig())
 
     val quotaAndAiState: StateFlow<QuotaAndAiState> = settingsRepo.quotaAndAiState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), QuotaAndAiState())
@@ -94,14 +108,33 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _settingsTestFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
     val settingsTestFeedback: StateFlow<ActionFeedbackState> = _settingsTestFeedback.asStateFlow()
 
+    private val _photosFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
+    val photosFeedback: StateFlow<ActionFeedbackState> = _photosFeedback.asStateFlow()
+
+    private val _photosAuthorized = MutableStateFlow(false)
+    val photosAuthorized: StateFlow<Boolean> = _photosAuthorized.asStateFlow()
+
+    private val _pendingPhotosConsentSender = MutableStateFlow<IntentSender?>(null)
+    val pendingPhotosConsentSender: StateFlow<IntentSender?> = _pendingPhotosConsentSender.asStateFlow()
+
+    private val _pendingLocalDeleteSender = MutableStateFlow<IntentSender?>(null)
+    val pendingLocalDeleteSender: StateFlow<IntentSender?> = _pendingLocalDeleteSender.asStateFlow()
+
     private val _livePreviewState = MutableStateFlow<LivePreviewState>(LivePreviewState.Inactive)
     val livePreviewState: StateFlow<LivePreviewState> = _livePreviewState.asStateFlow()
 
     private var captureWorkObserverJob: Job? = null
+    private var pendingUploadRequest: PendingPhotosUploadRequest? = null
+    private var pendingDeleteClipId: Long? = null
+
+    init {
+        checkPhotosAuthStatus()
+    }
 
     fun triggerCaptureNow() {
+        val currentFolder = cameraSettings.value.dcimSubfolder
         val workId = scheduler.triggerCaptureNow()
-        _captureFeedback.value = ActionFeedbackState.Working("Capturing clip to DCIM/ImouClips...")
+        _captureFeedback.value = ActionFeedbackState.Working("Capturing clip to DCIM/$currentFolder...")
         captureWorkObserverJob?.cancel()
         captureWorkObserverJob = viewModelScope.launch {
             scheduler.observeWorkInfo(workId).collect { info ->
@@ -109,7 +142,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     WorkInfo.State.SUCCEEDED -> {
                         val file = info.outputData.getString(CaptureWorker.KEY_FILENAME) ?: "clip.mp4"
                         val mode = info.outputData.getString(CaptureWorker.KEY_SOURCE_MODE) ?: "Capture"
-                        _captureFeedback.value = ActionFeedbackState.Success("Saved $file ($mode) to DCIM/ImouClips")
+                        val photosUploaded = info.outputData.getBoolean(CaptureWorker.KEY_PHOTOS_UPLOADED, false)
+                        val localDeleted = info.outputData.getBoolean(CaptureWorker.KEY_LOCAL_DELETED, false)
+                        val suffix = when {
+                            photosUploaded && localDeleted -> " • Uploaded to Photos & local deleted"
+                            photosUploaded -> " • Uploaded to Google Photos"
+                            else -> " in DCIM/$currentFolder"
+                        }
+                        _captureFeedback.value = ActionFeedbackState.Success("Saved $file ($mode)$suffix")
                     }
                     WorkInfo.State.FAILED -> {
                         val err = info.outputData.getString(CaptureWorker.KEY_ERROR_MSG) ?: "Capture failed."
@@ -130,7 +170,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateClipDuration(seconds: Int) {
         viewModelScope.launch {
-            settingsRepo.updateCameraSettings { it.copy(clipDurationSec = seconds.coerceIn(5, 30)) }
+            settingsRepo.updateCameraSettings { it.copy(clipDurationSec = seconds.coerceIn(5, 120)) }
         }
     }
 
@@ -140,10 +180,178 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateScheduleInterval(interval: ScheduleInterval) {
+    fun updateSchedule(intervalMinutes: Long, wifiOnly: Boolean) {
         viewModelScope.launch {
-            settingsRepo.updateCameraSettings { it.copy(scheduleInterval = interval) }
-            scheduler.applySchedule(interval)
+            val normalized = if (intervalMinutes <= 0L) 0L else intervalMinutes.coerceAtLeast(15L)
+            settingsRepo.updateCameraSettings {
+                it.copy(scheduleIntervalMinutes = normalized, scheduleWifiOnly = wifiOnly)
+            }
+            scheduler.applySchedule(normalized, wifiOnly)
+        }
+    }
+
+    fun updateCameraSettings(transform: (CameraSettings) -> CameraSettings) {
+        viewModelScope.launch {
+            settingsRepo.updateCameraSettings(transform)
+        }
+    }
+
+    fun updatePhotosSyncConfig(transform: (PhotosSyncConfig) -> PhotosSyncConfig) {
+        viewModelScope.launch {
+            settingsRepo.updatePhotosSyncConfig(transform)
+        }
+    }
+
+    fun checkPhotosAuthStatus() {
+        viewModelScope.launch {
+            _photosAuthorized.value = photosClient.isAuthorizedSilently()
+        }
+    }
+
+    fun authorizeGooglePhotos() {
+        viewModelScope.launch {
+            _photosFeedback.value = ActionFeedbackState.Working("Checking Google Photos API authorization...")
+            try {
+                photosClient.requestAccessToken()
+                _photosAuthorized.value = true
+                _photosFeedback.value = ActionFeedbackState.Success("Google Photos API authorized and ready.")
+            } catch (consent: PhotosConsentRequiredException) {
+                pendingUploadRequest = null
+                _pendingPhotosConsentSender.value = consent.intentSender
+                _photosFeedback.value = ActionFeedbackState.Working("Waiting for Google Photos OAuth consent...")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _photosAuthorized.value = false
+                _photosFeedback.value = ActionFeedbackState.Error(
+                    e.localizedMessage ?: "Google Photos authorization failed."
+                )
+            }
+        }
+    }
+
+    fun onPhotosConsentResult(resultOk: Boolean, data: Intent?) {
+        _pendingPhotosConsentSender.value = null
+        if (!resultOk || data == null) {
+            pendingUploadRequest = null
+            _photosFeedback.value = ActionFeedbackState.Error("Google Photos authorization was cancelled.")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val token = photosClient.extractTokenFromIntent(data)
+                _photosAuthorized.value = true
+                val pending = pendingUploadRequest
+                pendingUploadRequest = null
+                if (pending != null) {
+                    uploadClipToPhotos(
+                        clipId = pending.clipId,
+                        deleteLocalAfter = pending.deleteLocalAfter,
+                        tokenOverride = token
+                    )
+                } else {
+                    _photosFeedback.value = ActionFeedbackState.Success("Google Photos API authorized!")
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _photosFeedback.value = ActionFeedbackState.Error(
+                    e.localizedMessage ?: "Failed to read Google Photos authorization token."
+                )
+            }
+        }
+    }
+
+    fun dismissPhotosConsent() {
+        _pendingPhotosConsentSender.value = null
+        pendingUploadRequest = null
+    }
+
+    fun uploadClipToPhotos(
+        clipId: Long,
+        deleteLocalAfter: Boolean? = null,
+        tokenOverride: String? = null
+    ) {
+        viewModelScope.launch {
+            _photosFeedback.value = ActionFeedbackState.Working("Uploading clip to Google Photos...")
+            try {
+                val outcome = photosClient.uploadClipById(
+                    clipId = clipId,
+                    forceDeleteLocalAfter = deleteLocalAfter,
+                    tokenOverride = tokenOverride
+                )
+                _photosAuthorized.value = true
+                when (val deleteRes = outcome.localDeleteResult) {
+                    null -> {
+                        _photosFeedback.value = ActionFeedbackState.Success(
+                            "Uploaded to Google Photos (kept local copy)."
+                        )
+                    }
+                    LocalDeleteResult.Deleted -> {
+                        _photosFeedback.value = ActionFeedbackState.Success(
+                            "Uploaded to Google Photos and deleted local file."
+                        )
+                    }
+                    is LocalDeleteResult.RequiresConfirmation -> {
+                        pendingDeleteClipId = clipId
+                        _pendingLocalDeleteSender.value = deleteRes.intentSender
+                        _photosFeedback.value = ActionFeedbackState.Working(
+                            "Uploaded to Google Photos. Confirm local MediaStore deletion..."
+                        )
+                    }
+                    is LocalDeleteResult.Failed -> {
+                        _photosFeedback.value = ActionFeedbackState.Error(
+                            "Uploaded to Google Photos, but local delete failed: ${deleteRes.reason}"
+                        )
+                    }
+                }
+            } catch (consent: PhotosConsentRequiredException) {
+                pendingUploadRequest = PendingPhotosUploadRequest(clipId, deleteLocalAfter)
+                _pendingPhotosConsentSender.value = consent.intentSender
+                _photosFeedback.value = ActionFeedbackState.Working("Grant Google Photos permission to upload...")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("MainViewModel", "Photos upload failed", e)
+                _photosFeedback.value = ActionFeedbackState.Error(
+                    e.localizedMessage ?: "Google Photos upload failed."
+                )
+            }
+        }
+    }
+
+    fun deleteLocalClipFile(clipId: Long) {
+        viewModelScope.launch {
+            val clip = historyRepo.getClipById(clipId) ?: return@launch
+            if (clip.localDeleted) return@launch
+            _photosFeedback.value = ActionFeedbackState.Working("Deleting local file ${clip.filename}...")
+            when (val res = mediaSaver.deleteLocalMedia(clip.mediaStoreUri)) {
+                LocalDeleteResult.Deleted -> {
+                    historyRepo.markLocalDeleted(clipId, true)
+                    _photosFeedback.value = ActionFeedbackState.Success("Deleted local file ${clip.filename}.")
+                }
+                is LocalDeleteResult.RequiresConfirmation -> {
+                    pendingDeleteClipId = clipId
+                    _pendingLocalDeleteSender.value = res.intentSender
+                }
+                is LocalDeleteResult.Failed -> {
+                    _photosFeedback.value = ActionFeedbackState.Error(res.reason)
+                }
+            }
+        }
+    }
+
+    fun onLocalDeleteConfirmed(resultOk: Boolean) {
+        _pendingLocalDeleteSender.value = null
+        val clipId = pendingDeleteClipId
+        pendingDeleteClipId = null
+        if (resultOk && clipId != null) {
+            viewModelScope.launch {
+                historyRepo.markLocalDeleted(clipId, true)
+                _photosFeedback.value = ActionFeedbackState.Success("Local MediaStore file deleted.")
+            }
+        } else if (!resultOk) {
+            _photosFeedback.value = ActionFeedbackState.Error("Local file deletion was cancelled.")
         }
     }
 
@@ -217,8 +425,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     endTimeParam = endDt.format(fmt),
                     estimatedDurationSec = durationSec
                 )
+                val syncDetail = if (outcome.photosUploaded) " • Synced to Photos" else ""
                 _sdDownloadFeedback.value = ActionFeedbackState.Success(
-                    "Saved ${outcome.filename} (${formatBytes(outcome.sizeBytes)}) to DCIM/ImouClips"
+                    "Saved ${outcome.filename} (${formatBytes(outcome.sizeBytes)}) to DCIM/${settings.dcimSubfolder}$syncDetail"
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -296,7 +505,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun saveCameraSettings(updated: CameraSettings) {
         viewModelScope.launch {
             settingsRepo.updateCameraSettings { updated }
-            _settingsTestFeedback.value = ActionFeedbackState.Success("Camera & Cloud settings saved.")
+            imouApi.clearHlsCache()
+            scheduler.applySchedule(updated.scheduleIntervalMinutes, updated.scheduleWifiOnly)
+            _settingsTestFeedback.value = ActionFeedbackState.Success("All configuration settings saved.")
         }
     }
 
@@ -341,6 +552,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetMonthlyQuota() {
         viewModelScope.launch {
             settingsRepo.resetCloudQuota()
+            imouApi.clearHlsCache()
             _settingsTestFeedback.value = ActionFeedbackState.Success("Monthly Cloud MB quota counter reset to 0 MB.")
         }
     }
@@ -348,7 +560,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun resetTier1Cooldown() {
         viewModelScope.launch {
             settingsRepo.setTier1CooldownUntil(0L)
-            _settingsTestFeedback.value = ActionFeedbackState.Success("Gemini 4 Hydrogen Tier 1 re-enabled.")
+            _settingsTestFeedback.value = ActionFeedbackState.Success("Cloud Gemini Tier 1 re-enabled.")
         }
     }
 

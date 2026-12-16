@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cloud
+import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
@@ -31,7 +32,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
@@ -50,27 +53,44 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.media.ClipCaptureEngine
 import com.example.model.CameraSettings
+import com.example.model.PhotosSyncConfig
 import com.example.model.QuotaAndAiState
 import com.example.ui.ActionFeedbackState
 import com.example.ui.components.FeedbackBanner
+import com.example.ui.components.PhotosSyncSettingsCard
 import com.example.ui.components.QuotaProgressCard
+import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
     cameraSettings: CameraSettings,
+    photosSyncConfig: PhotosSyncConfig,
+    photosAuthorized: Boolean,
     quotaState: QuotaAndAiState,
     feedbackState: ActionFeedbackState,
+    photosFeedback: ActionFeedbackState,
     onSaveSettings: (CameraSettings) -> Unit,
     onTestRtsp: (CameraSettings) -> Unit,
     onTestCloudAuth: (CameraSettings) -> Unit,
     onResetQuota: () -> Unit,
     onResetTier1Cooldown: () -> Unit,
+    onAuthorizePhotos: () -> Unit,
+    onUpdatePhotosConfig: ((PhotosSyncConfig) -> PhotosSyncConfig) -> Unit,
     modifier: Modifier = Modifier
 ) {
     var ip by remember { mutableStateOf(cameraSettings.cameraIp) }
     var portText by remember { mutableStateOf(cameraSettings.rtspPort.toString()) }
+    var rtspUser by remember { mutableStateOf(cameraSettings.rtspUsername) }
     var safetyCode by remember { mutableStateOf(cameraSettings.safetyCode) }
     var subtype by remember { mutableIntStateOf(cameraSettings.streamSubtype) }
+    var forceRtpTcp by remember { mutableStateOf(cameraSettings.forceRtpTcp) }
+    var rtspTimeoutSec by remember { mutableIntStateOf(cameraSettings.rtspTimeoutSec) }
+
+    var dcimSubfolder by remember { mutableStateOf(cameraSettings.dcimSubfolder) }
+    var livePrefix by remember { mutableStateOf(cameraSettings.liveFilePrefix) }
+    var autoPrefix by remember { mutableStateOf(cameraSettings.autoFilePrefix) }
+    var sdPrefix by remember { mutableStateOf(cameraSettings.sdFilePrefix) }
+    var intruderPrefix by remember { mutableStateOf(cameraSettings.intruderFilePrefix) }
 
     var apiHost by remember { mutableStateOf(cameraSettings.apiHost) }
     var appId by remember { mutableStateOf(cameraSettings.appId) }
@@ -78,6 +98,10 @@ fun SettingsScreen(
     var deviceId by remember { mutableStateOf(cameraSettings.deviceId) }
     var channelId by remember { mutableStateOf(cameraSettings.channelId) }
     var cloudStreamId by remember { mutableIntStateOf(cameraSettings.cloudStreamId) }
+    var cloudLimitMbText by remember { mutableStateOf(cameraSettings.cloudMonthlyLimitMb.toInt().toString()) }
+    var enforceCloudQuotaCap by remember { mutableStateOf(cameraSettings.enforceCloudQuotaCap) }
+    var autoDowngradeSdAtPct by remember { mutableIntStateOf(cameraSettings.autoDowngradeSdAtPct) }
+    var hlsUrlCacheMinutes by remember { mutableIntStateOf(cameraSettings.hlsUrlCacheMinutes) }
 
     var showSafetyCode by remember { mutableStateOf(false) }
     var showAppSecret by remember { mutableStateOf(false) }
@@ -85,27 +109,51 @@ fun SettingsScreen(
     LaunchedEffect(cameraSettings) {
         ip = cameraSettings.cameraIp
         portText = cameraSettings.rtspPort.toString()
+        rtspUser = cameraSettings.rtspUsername
         safetyCode = cameraSettings.safetyCode
         subtype = cameraSettings.streamSubtype
+        forceRtpTcp = cameraSettings.forceRtpTcp
+        rtspTimeoutSec = cameraSettings.rtspTimeoutSec
+        dcimSubfolder = cameraSettings.dcimSubfolder
+        livePrefix = cameraSettings.liveFilePrefix
+        autoPrefix = cameraSettings.autoFilePrefix
+        sdPrefix = cameraSettings.sdFilePrefix
+        intruderPrefix = cameraSettings.intruderFilePrefix
         apiHost = cameraSettings.apiHost
         appId = cameraSettings.appId
         appSecret = cameraSettings.appSecret
         deviceId = cameraSettings.deviceId
         channelId = cameraSettings.channelId
         cloudStreamId = cameraSettings.cloudStreamId
+        cloudLimitMbText = cameraSettings.cloudMonthlyLimitMb.toInt().toString()
+        enforceCloudQuotaCap = cameraSettings.enforceCloudQuotaCap
+        autoDowngradeSdAtPct = cameraSettings.autoDowngradeSdAtPct
+        hlsUrlCacheMinutes = cameraSettings.hlsUrlCacheMinutes
     }
 
     fun buildDraft(): CameraSettings = cameraSettings.copy(
         cameraIp = ip.trim(),
         rtspPort = portText.toIntOrNull()?.coerceIn(1, 65535) ?: 554,
+        rtspUsername = rtspUser.trim().ifBlank { "admin" },
         safetyCode = safetyCode,
         streamSubtype = subtype,
+        forceRtpTcp = forceRtpTcp,
+        rtspTimeoutSec = rtspTimeoutSec.coerceIn(5, 30),
+        dcimSubfolder = dcimSubfolder.trim().ifBlank { "ImouClips" },
+        liveFilePrefix = livePrefix.trim().ifBlank { "LIVE" },
+        autoFilePrefix = autoPrefix.trim().ifBlank { "AUTO" },
+        sdFilePrefix = sdPrefix.trim().ifBlank { "SD" },
+        intruderFilePrefix = intruderPrefix.trim().ifBlank { "INTRUDER" },
         apiHost = apiHost.trim().ifBlank { "https://openapi-sg.easy4ip.com/openapi" },
         appId = appId.trim(),
         appSecret = appSecret.trim(),
         deviceId = deviceId.trim(),
         channelId = channelId.trim().ifBlank { "0" },
-        cloudStreamId = cloudStreamId
+        cloudStreamId = cloudStreamId,
+        cloudMonthlyLimitMb = cloudLimitMbText.toDoubleOrNull()?.coerceIn(100.0, 100_000.0) ?: 2048.0,
+        enforceCloudQuotaCap = enforceCloudQuotaCap,
+        autoDowngradeSdAtPct = autoDowngradeSdAtPct.coerceIn(25, 100),
+        hlsUrlCacheMinutes = hlsUrlCacheMinutes.coerceIn(0, 30)
     )
 
     LazyColumn(
@@ -115,6 +163,17 @@ fun SettingsScreen(
     ) {
         item {
             FeedbackBanner(state = feedbackState)
+        }
+
+        // Google Photos Library API & Post-Upload Cleanup
+        item {
+            PhotosSyncSettingsCard(
+                photosSyncConfig = photosSyncConfig,
+                photosAuthorized = photosAuthorized,
+                photosFeedback = photosFeedback,
+                onAuthorizePhotos = onAuthorizePhotos,
+                onUpdatePhotosConfig = onUpdatePhotosConfig
+            )
         }
 
         // Local RTSP Section
@@ -158,24 +217,35 @@ fun SettingsScreen(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = safetyCode,
-                        onValueChange = { safetyCode = it },
-                        label = { Text("Safety Code / Password") },
-                        singleLine = true,
-                        visualTransformation = if (showSafetyCode) VisualTransformation.None else PasswordVisualTransformation(),
-                        trailingIcon = {
-                            IconButton(onClick = { showSafetyCode = !showSafetyCode }) {
-                                Icon(
-                                    imageVector = if (showSafetyCode) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = "Toggle safety code visibility"
-                                )
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_safety_code_input")
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = rtspUser,
+                            onValueChange = { rtspUser = it },
+                            label = { Text("RTSP User") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("settings_rtsp_user_input")
+                        )
+                        OutlinedTextField(
+                            value = safetyCode,
+                            onValueChange = { safetyCode = it },
+                            label = { Text("Safety Code") },
+                            singleLine = true,
+                            visualTransformation = if (showSafetyCode) VisualTransformation.None else PasswordVisualTransformation(),
+                            trailingIcon = {
+                                IconButton(onClick = { showSafetyCode = !showSafetyCode }) {
+                                    Icon(
+                                        imageVector = if (showSafetyCode) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                        contentDescription = "Toggle safety code visibility"
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .weight(1.6f)
+                                .testTag("settings_safety_code_input")
+                        )
+                    }
 
                     Spacer(modifier = Modifier.height(10.dp))
                     Text("Live Capture Subtype", style = MaterialTheme.typography.labelLarge)
@@ -195,6 +265,42 @@ fun SettingsScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Force RTP over TCP", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                text = "Prevents UDP packet drop on mobile Wi-Fi.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = forceRtpTcp,
+                            onCheckedChange = { forceRtpTcp = it },
+                            modifier = Modifier.testTag("settings_force_rtp_tcp_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("RTSP Socket Timeout", style = MaterialTheme.typography.labelLarge)
+                        Text("${rtspTimeoutSec}s", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = rtspTimeoutSec.toFloat(),
+                        onValueChange = { rtspTimeoutSec = it.roundToInt().coerceIn(5, 30) },
+                        valueRange = 5f..30f,
+                        steps = 4,
+                        modifier = Modifier.testTag("settings_rtsp_timeout_slider")
+                    )
+
                     Surface(
                         color = MaterialTheme.colorScheme.surfaceVariant,
                         shape = MaterialTheme.shapes.small,
@@ -222,7 +328,70 @@ fun SettingsScreen(
                     ) {
                         Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Test Local RTSP Socket")
+                        Text("Save & Test Local RTSP Socket")
+                    }
+                }
+            }
+        }
+
+        // Storage Folder & Filename Prefixes
+        item {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = MaterialTheme.shapes.medium,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f), MaterialTheme.shapes.medium)
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Folder, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Storage Folder & File Naming", style = MaterialTheme.typography.titleMedium)
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = dcimSubfolder,
+                        onValueChange = { dcimSubfolder = it },
+                        label = { Text("DCIM Subfolder Name") },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("settings_dcim_subfolder_input")
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = livePrefix,
+                            onValueChange = { livePrefix = it },
+                            label = { Text("Live Prefix") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = autoPrefix,
+                            onValueChange = { autoPrefix = it },
+                            label = { Text("Auto Prefix") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(
+                            value = sdPrefix,
+                            onValueChange = { sdPrefix = it },
+                            label = { Text("SD Prefix") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
+                        OutlinedTextField(
+                            value = intruderPrefix,
+                            onValueChange = { intruderPrefix = it },
+                            label = { Text("Intruder Prefix") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f)
+                        )
                     }
                 }
             }
@@ -250,9 +419,7 @@ fun SettingsScreen(
                         onValueChange = { apiHost = it },
                         label = { Text("API Host") },
                         singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_api_host_input")
+                        modifier = Modifier.fillMaxWidth().testTag("settings_api_host_input")
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(
@@ -260,9 +427,7 @@ fun SettingsScreen(
                         onValueChange = { appId = it },
                         label = { Text("AppId") },
                         singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_app_id_input")
+                        modifier = Modifier.fillMaxWidth().testTag("settings_app_id_input")
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(
@@ -279,32 +444,34 @@ fun SettingsScreen(
                                 )
                             }
                         },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_app_secret_input")
+                        modifier = Modifier.fillMaxWidth().testTag("settings_app_secret_input")
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedTextField(
                             value = deviceId,
                             onValueChange = { deviceId = it },
-                            label = { Text("Device Serial (deviceId)") },
+                            label = { Text("Device Serial") },
                             singleLine = true,
-                            modifier = Modifier
-                                .weight(2f)
-                                .testTag("settings_device_id_input")
+                            modifier = Modifier.weight(2f).testTag("settings_device_id_input")
                         )
                         OutlinedTextField(
                             value = channelId,
                             onValueChange = { channelId = it },
-                            label = { Text("Channel") },
+                            label = { Text("Ch") },
                             singleLine = true,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("settings_channel_id_input")
+                            modifier = Modifier.weight(0.8f).testTag("settings_channel_id_input")
                         )
                     }
-
+                    Spacer(modifier = Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = cloudLimitMbText,
+                        onValueChange = { cloudLimitMbText = it.filter(Char::isDigit) },
+                        label = { Text("Monthly Cloud Quota Cap (MB)") },
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth().testTag("settings_cloud_limit_input")
+                    )
                     Spacer(modifier = Modifier.height(10.dp))
                     Text("Cloud Stream Quality", style = MaterialTheme.typography.labelLarge)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -322,23 +489,73 @@ fun SettingsScreen(
                         )
                     }
 
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Hard-Stop Cloud at Monthly Cap", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                text = "Blocks Cloud HLS when 100% MB quota is used to prevent overage.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = enforceCloudQuotaCap,
+                            onCheckedChange = { enforceCloudQuotaCap = it },
+                            modifier = Modifier.testTag("settings_enforce_quota_cap_switch")
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Auto-Downgrade HD -> SD at Quota", style = MaterialTheme.typography.labelLarge)
+                        Text("${autoDowngradeSdAtPct}%", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                    Slider(
+                        value = autoDowngradeSdAtPct.toFloat(),
+                        onValueChange = { autoDowngradeSdAtPct = ((it / 5f).roundToInt() * 5).coerceIn(25, 100) },
+                        valueRange = 25f..100f,
+                        steps = 14,
+                        modifier = Modifier.testTag("settings_auto_downgrade_sd_slider")
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("HLS Stream URL Cache TTL", style = MaterialTheme.typography.labelLarge)
+                        Text(
+                            text = if (hlsUrlCacheMinutes == 0) "Off" else "${hlsUrlCacheMinutes}m",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    Slider(
+                        value = hlsUrlCacheMinutes.toFloat(),
+                        onValueChange = { hlsUrlCacheMinutes = it.roundToInt().coerceIn(0, 30) },
+                        valueRange = 0f..30f,
+                        steps = 5,
+                        modifier = Modifier.testTag("settings_hls_cache_slider")
+                    )
+
                     Spacer(modifier = Modifier.height(12.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         OutlinedButton(
                             onClick = { onTestCloudAuth(buildDraft()) },
-                            modifier = Modifier
-                                .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .testTag("test_cloud_auth_button")
+                            modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("test_cloud_auth_button")
                         ) {
                             Text("Test Auth")
                         }
                         OutlinedButton(
                             onClick = onResetQuota,
-                            modifier = Modifier
-                                .weight(1f)
-                                .minimumInteractiveComponentSize()
-                                .testTag("reset_quota_button")
+                            modifier = Modifier.weight(1f).minimumInteractiveComponentSize().testTag("reset_quota_button")
                         ) {
                             Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
@@ -357,33 +574,15 @@ fun SettingsScreen(
             )
         }
 
-        // Hybrid AI Info & Save CTA
         item {
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)),
-                shape = MaterialTheme.shapes.medium,
-                modifier = Modifier.fillMaxWidth()
+            OutlinedButton(
+                onClick = onResetTier1Cooldown,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .testTag("reset_tier1_cooldown_button")
             ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    Text("Hybrid AI & MediaStore Info", style = MaterialTheme.typography.titleMedium)
-                    Spacer(modifier = Modifier.height(6.dp))
-                    Text(
-                        text = "Tier 1 uses Gemini 4 Hydrogen via keyless Firebase AI Logic (authenticated automatically via App Check). " +
-                            "Tier 2 falls back seamlessly to on-device ML Kit Pose Detection (inFrameLikelihood >= 0.6).",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedButton(
-                        onClick = onResetTier1Cooldown,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .minimumInteractiveComponentSize()
-                            .testTag("reset_tier1_cooldown_button")
-                    ) {
-                        Text("Re-enable Tier 1 Gemini Cloud Immediately")
-                    }
-                }
+                Text("Re-enable Tier 1 Gemini Cloud Immediately")
             }
         }
 
@@ -397,7 +596,7 @@ fun SettingsScreen(
             ) {
                 Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Save Configuration")
+                Text("Save All Configuration")
             }
             Spacer(modifier = Modifier.height(16.dp))
         }

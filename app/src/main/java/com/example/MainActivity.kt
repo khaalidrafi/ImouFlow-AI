@@ -1,9 +1,13 @@
 package com.example
 
+import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
@@ -33,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -129,6 +134,8 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
 
     val cameraSettings by viewModel.cameraSettings.collectAsStateWithLifecycle()
     val guardConfig by viewModel.guardConfig.collectAsStateWithLifecycle()
+    val photosSyncConfig by viewModel.photosSyncConfig.collectAsStateWithLifecycle()
+    val photosAuthorized by viewModel.photosAuthorized.collectAsStateWithLifecycle()
     val quotaState by viewModel.quotaAndAiState.collectAsStateWithLifecycle()
     val guardStatus by viewModel.guardRuntimeStatus.collectAsStateWithLifecycle()
     val clipHistory by viewModel.clipHistory.collectAsStateWithLifecycle()
@@ -136,7 +143,36 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
     val sdQueryState by viewModel.sdQueryState.collectAsStateWithLifecycle()
     val sdDownloadFeedback by viewModel.sdDownloadFeedback.collectAsStateWithLifecycle()
     val settingsTestFeedback by viewModel.settingsTestFeedback.collectAsStateWithLifecycle()
+    val photosFeedback by viewModel.photosFeedback.collectAsStateWithLifecycle()
     val livePreviewState by viewModel.livePreviewState.collectAsStateWithLifecycle()
+
+    val pendingPhotosConsentSender by viewModel.pendingPhotosConsentSender.collectAsStateWithLifecycle()
+    val pendingLocalDeleteSender by viewModel.pendingLocalDeleteSender.collectAsStateWithLifecycle()
+
+    val photosConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onPhotosConsentResult(
+            resultOk = result.resultCode == Activity.RESULT_OK,
+            data = result.data
+        )
+    }
+
+    val localDeleteLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        viewModel.onLocalDeleteConfirmed(result.resultCode == Activity.RESULT_OK)
+    }
+
+    LaunchedEffect(pendingPhotosConsentSender) {
+        val sender = pendingPhotosConsentSender ?: return@LaunchedEffect
+        photosConsentLauncher.launch(IntentSenderRequest.Builder(sender).build())
+    }
+
+    LaunchedEffect(pendingLocalDeleteSender) {
+        val sender = pendingLocalDeleteSender ?: return@LaunchedEffect
+        localDeleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+    }
 
     fun navigateToTab(route: AppRoute) {
         navController.navigate(route) {
@@ -242,14 +278,19 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
                                 cameraSettings = cameraSettings,
                                 quotaState = quotaState,
                                 captureFeedback = captureFeedback,
+                                photosFeedback = photosFeedback,
                                 livePreviewState = livePreviewState,
                                 clipHistory = clipHistory,
                                 onCaptureNow = viewModel::triggerCaptureNow,
                                 onDurationChanged = viewModel::updateClipDuration,
                                 onRoutingChanged = viewModel::updateRoutingMode,
-                                onScheduleChanged = viewModel::updateScheduleInterval,
+                                onScheduleChanged = viewModel::updateSchedule,
                                 onStartPreview = viewModel::startLivePreview,
                                 onStopPreview = viewModel::stopLivePreview,
+                                onUploadClipPhotos = { id, deleteLocal ->
+                                    viewModel.uploadClipToPhotos(id, deleteLocal)
+                                },
+                                onDeleteLocalClip = viewModel::deleteLocalClipFile,
                                 onDeleteClip = viewModel::deleteClipRecord
                             )
                         }
@@ -275,13 +316,18 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
                         composable<AppRoute.Settings> {
                             SettingsScreen(
                                 cameraSettings = cameraSettings,
+                                photosSyncConfig = photosSyncConfig,
+                                photosAuthorized = photosAuthorized,
                                 quotaState = quotaState,
                                 feedbackState = settingsTestFeedback,
+                                photosFeedback = photosFeedback,
                                 onSaveSettings = viewModel::saveCameraSettings,
                                 onTestRtsp = viewModel::testRtspConnection,
                                 onTestCloudAuth = viewModel::testCloudApiAuth,
                                 onResetQuota = viewModel::resetMonthlyQuota,
-                                onResetTier1Cooldown = viewModel::resetTier1Cooldown
+                                onResetTier1Cooldown = viewModel::resetTier1Cooldown,
+                                onAuthorizePhotos = viewModel::authorizeGooglePhotos,
+                                onUpdatePhotosConfig = viewModel::updatePhotosSyncConfig
                             )
                         }
                     }

@@ -21,13 +21,11 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.LiveTv
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
@@ -36,47 +34,53 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.ClipHistoryEntity
 import com.example.model.CameraSettings
 import com.example.model.QuotaAndAiState
 import com.example.model.RoutingMode
-import com.example.model.ScheduleInterval
 import com.example.ui.ActionFeedbackState
 import com.example.ui.LivePreviewState
+import com.example.ui.components.ClipHistoryRowCard
 import com.example.ui.components.FeedbackBanner
 import com.example.ui.components.LiveStreamPlayerBox
 import com.example.ui.components.QuotaProgressCard
 import com.example.ui.components.StatusPillBadge
 import com.example.ui.components.VideoPlayerDialog
-import com.example.ui.formatBytes
-import java.time.Instant
-import java.time.ZoneId
-import java.time.format.DateTimeFormatter
 import kotlin.math.roundToInt
+
+private val schedulePresets = listOf(
+    0L to "Off",
+    15L to "15m",
+    30L to "30m",
+    60L to "1h",
+    120L to "2h",
+    360L to "6h",
+    720L to "12h"
+)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -84,19 +88,37 @@ fun LiveAndAutoScreen(
     cameraSettings: CameraSettings,
     quotaState: QuotaAndAiState,
     captureFeedback: ActionFeedbackState,
+    photosFeedback: ActionFeedbackState,
     livePreviewState: LivePreviewState,
     clipHistory: List<ClipHistoryEntity>,
     onCaptureNow: () -> Unit,
     onDurationChanged: (Int) -> Unit,
     onRoutingChanged: (RoutingMode) -> Unit,
-    onScheduleChanged: (ScheduleInterval) -> Unit,
+    onScheduleChanged: (intervalMinutes: Long, wifiOnly: Boolean) -> Unit,
     onStartPreview: () -> Unit,
     onStopPreview: () -> Unit,
+    onUploadClipPhotos: (clipId: Long, deleteLocalAfter: Boolean) -> Unit,
+    onDeleteLocalClip: (Long) -> Unit,
     onDeleteClip: (Long) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     var playingClip by remember { mutableStateOf<ClipHistoryEntity?>(null) }
+    var customMinutesText by remember {
+        mutableStateOf(
+            if (cameraSettings.scheduleIntervalMinutes > 0L) {
+                cameraSettings.scheduleIntervalMinutes.toString()
+            } else {
+                ""
+            }
+        )
+    }
+
+    LaunchedEffect(cameraSettings.scheduleIntervalMinutes) {
+        if (cameraSettings.scheduleIntervalMinutes > 0L) {
+            customMinutesText = cameraSettings.scheduleIntervalMinutes.toString()
+        }
+    }
 
     playingClip?.let { clip ->
         VideoPlayerDialog(
@@ -112,7 +134,6 @@ fun LiveAndAutoScreen(
         modifier = modifier.fillMaxSize()
     ) {
         item {
-            // Hero Banner Card with generated visual artwork
             Card(
                 shape = MaterialTheme.shapes.large,
                 modifier = Modifier
@@ -157,7 +178,7 @@ fun LiveAndAutoScreen(
                                 dotColor = MaterialTheme.colorScheme.secondary
                             )
                             StatusPillBadge(
-                                text = "DCIM/ImouClips",
+                                text = "DCIM/${cameraSettings.dcimSubfolder}",
                                 containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                 contentColor = MaterialTheme.colorScheme.onSecondaryContainer
                             )
@@ -170,7 +191,7 @@ fun LiveAndAutoScreen(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Saves ${cameraSettings.clipDurationSec}s MP4 clips directly to MediaStore for automatic Google Photos backup.",
+                            text = "Saves ${cameraSettings.clipDurationSec}s MP4 clips to DCIM/${cameraSettings.dcimSubfolder} with optional Google Photos API upload & local cleanup.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -229,7 +250,12 @@ fun LiveAndAutoScreen(
             FeedbackBanner(state = captureFeedback)
         }
 
-        // Live Preview Player Card
+        if (photosFeedback !is ActionFeedbackState.Idle) {
+            item {
+                FeedbackBanner(state = photosFeedback)
+            }
+        }
+
         if (livePreviewState !is LivePreviewState.Inactive) {
             item {
                 Card(
@@ -269,7 +295,9 @@ fun LiveAndAutoScreen(
                                 Spacer(modifier = Modifier.height(10.dp))
                                 LiveStreamPlayerBox(
                                     streamUrl = livePreviewState.streamUrl,
-                                    isRtsp = livePreviewState.isRtsp
+                                    isRtsp = livePreviewState.isRtsp,
+                                    forceRtpTcp = cameraSettings.forceRtpTcp,
+                                    rtspTimeoutSec = cameraSettings.rtspTimeoutSec
                                 )
                             }
                             is LivePreviewState.Error -> {
@@ -349,9 +377,9 @@ fun LiveAndAutoScreen(
                     }
                     Slider(
                         value = cameraSettings.clipDurationSec.toFloat(),
-                        onValueChange = { onDurationChanged(it.roundToInt()) },
-                        valueRange = 5f..30f,
-                        steps = 24,
+                        onValueChange = { onDurationChanged(((it / 5f).roundToInt() * 5).coerceIn(5, 120)) },
+                        valueRange = 5f..120f,
+                        steps = 22,
                         modifier = Modifier.testTag("clip_duration_slider")
                     )
 
@@ -375,20 +403,70 @@ fun LiveAndAutoScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        ScheduleInterval.entries.forEach { interval ->
+                        schedulePresets.forEach { (mins, label) ->
                             FilterChip(
-                                selected = cameraSettings.scheduleInterval == interval,
-                                onClick = { onScheduleChanged(interval) },
-                                label = { Text(interval.label) },
-                                modifier = Modifier.testTag("schedule_chip_${interval.name.lowercase()}")
+                                selected = cameraSettings.scheduleIntervalMinutes == mins,
+                                onClick = { onScheduleChanged(mins, cameraSettings.scheduleWifiOnly) },
+                                label = { Text(label) },
+                                modifier = Modifier.testTag("schedule_chip_${mins}m")
                             )
                         }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        OutlinedTextField(
+                            value = customMinutesText,
+                            onValueChange = { customMinutesText = it.filter(Char::isDigit) },
+                            label = { Text("Custom min (>=15)") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("custom_schedule_minutes_input")
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val parsed = customMinutesText.toLongOrNull()?.coerceAtLeast(15L) ?: 15L
+                                customMinutesText = parsed.toString()
+                                onScheduleChanged(parsed, cameraSettings.scheduleWifiOnly)
+                            },
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .testTag("apply_custom_schedule_button")
+                        ) {
+                            Text("Apply")
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Run Scheduled Sync on Wi-Fi Only", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                text = "Requires unmetered Wi-Fi network before auto-capture.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = cameraSettings.scheduleWifiOnly,
+                            onCheckedChange = { wifiOnly ->
+                                onScheduleChanged(cameraSettings.scheduleIntervalMinutes, wifiOnly)
+                            },
+                            modifier = Modifier.testTag("schedule_wifi_only_switch")
+                        )
                     }
                 }
             }
         }
 
-        // Saved Clips History Header
         item {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -443,7 +521,7 @@ fun LiveAndAutoScreen(
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Configure your IPC-A22EP-L in Settings and tap Capture Now to export MP4s to DCIM/ImouClips.",
+                            text = "Configure your IPC-A22EP-L in Settings and tap Capture Now to export MP4s to DCIM/${cameraSettings.dcimSubfolder}.",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -463,138 +541,21 @@ fun LiveAndAutoScreen(
                         }
                         context.startActivity(Intent.createChooser(shareIntent, "Share ${clip.filename}"))
                     },
-                    onDelete = { onDeleteClip(clip.id) }
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun ClipHistoryRowCard(
-    clip: ClipHistoryEntity,
-    onPlay: () -> Unit,
-    onShare: () -> Unit,
-    onDelete: () -> Unit
-) {
-    val timeText = remember(clip.createdAtMs) {
-        DateTimeFormatter.ofPattern("MMM dd, HH:mm:ss")
-            .withZone(ZoneId.systemDefault())
-            .format(Instant.ofEpochMilli(clip.createdAtMs))
-    }
-
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        shape = MaterialTheme.shapes.medium,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(
-                width = 1.dp,
-                color = if (clip.suspicious) {
-                    MaterialTheme.colorScheme.error.copy(alpha = 0.7f)
-                } else {
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
-                },
-                shape = MaterialTheme.shapes.medium
-            )
-            .testTag("clip_history_card_${clip.id}")
-    ) {
-        Column(modifier = Modifier.padding(14.dp)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = clip.filename,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = formatBytes(clip.sizeBytes),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-            Spacer(modifier = Modifier.height(6.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                StatusPillBadge(
-                    text = clip.sourceMode,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                if (clip.aiTierUsed != "None") {
-                    StatusPillBadge(
-                        text = clip.aiTierUsed,
-                        containerColor = if (clip.suspicious) {
-                            MaterialTheme.colorScheme.errorContainer
-                        } else {
-                            MaterialTheme.colorScheme.tertiaryContainer
-                        },
-                        contentColor = if (clip.suspicious) {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            MaterialTheme.colorScheme.onTertiaryContainer
+                    onUploadPhotos = { deleteAfter ->
+                        onUploadClipPhotos(clip.id, deleteAfter)
+                    },
+                    onOpenInPhotos = {
+                        if (clip.photosProductUrl.isNotBlank()) {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(clip.photosProductUrl))
+                                )
+                            }
                         }
-                    )
-                }
-            }
-            if (clip.summary.isNotBlank()) {
-                Spacer(modifier = Modifier.height(6.dp))
-                Text(
-                    text = clip.summary,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    },
+                    onDeleteLocalFile = { onDeleteLocalClip(clip.id) },
+                    onRemoveFromHistory = { onDeleteClip(clip.id) }
                 )
-            }
-            Spacer(modifier = Modifier.height(8.dp))
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Text(
-                    text = "$timeText • ${clip.durationSec}s",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onPlay,
-                        modifier = Modifier.testTag("play_clip_${clip.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = "Play ${clip.filename}",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    IconButton(
-                        onClick = onShare,
-                        modifier = Modifier.testTag("share_clip_${clip.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Share,
-                            contentDescription = "Share ${clip.filename}"
-                        )
-                    }
-                    IconButton(
-                        onClick = onDelete,
-                        modifier = Modifier.testTag("delete_clip_${clip.id}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.DeleteOutline,
-                            contentDescription = "Remove ${clip.filename} from history",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
             }
         }
     }

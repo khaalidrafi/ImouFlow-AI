@@ -7,6 +7,7 @@ import com.example.data.local.SettingsRepository
 import com.example.imou.ImouOpenApiClient
 import com.example.media.ClipCaptureEngine
 import com.example.media.MediaStoreClipSaver
+import com.example.photos.GooglePhotosClient
 import com.example.work.CaptureScheduler
 
 class AppContainer(context: Context) {
@@ -32,13 +33,23 @@ class AppContainer(context: Context) {
         MediaStoreClipSaver(appContext)
     }
 
+    val googlePhotosClient: GooglePhotosClient by lazy {
+        GooglePhotosClient(
+            context = appContext,
+            settingsRepository = settingsRepository,
+            clipHistoryRepository = clipHistoryRepository,
+            mediaStoreClipSaver = mediaStoreClipSaver
+        )
+    }
+
     val clipCaptureEngine: ClipCaptureEngine by lazy {
         ClipCaptureEngine(
             context = appContext,
             settingsRepository = settingsRepository,
             clipHistoryRepository = clipHistoryRepository,
             mediaStoreClipSaver = mediaStoreClipSaver,
-            imouOpenApiClient = imouOpenApiClient
+            imouOpenApiClient = imouOpenApiClient,
+            googlePhotosClient = googlePhotosClient
         )
     }
 

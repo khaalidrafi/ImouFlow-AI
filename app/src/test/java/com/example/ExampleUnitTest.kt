@@ -1,11 +1,16 @@
 package com.example
 
+import com.example.guard.CloudEscalationDecision
+import com.example.guard.CostEngineeringEngine
 import com.example.guard.GuardWindowEvaluator
+import com.example.guard.ImouStreamPlan
 import com.example.imou.ImouOpenApiClient
 import com.example.media.ClipCaptureEngine
+import com.example.model.AiCostMode
 import com.example.model.CameraSettings
 import com.example.model.GuardConfig
 import com.example.model.GuardWindowMode
+import com.example.model.QuotaAndAiState
 import java.time.LocalDateTime
 import java.time.ZoneId
 import org.junit.Assert.assertEquals
@@ -58,8 +63,8 @@ class ExampleUnitTest {
         val cfg = GuardConfig(
             armed = true,
             windowMode = GuardWindowMode.DAILY_WINDOW,
-            startMinuteOfDay = 23 * 60, // 23:00
-            endMinuteOfDay = 6 * 60     // 06:00
+            startMinuteOfDay = 23 * 60,
+            endMinuteOfDay = 6 * 60
         )
         val zone = ZoneId.systemDefault()
         val at2330 = LocalDateTime.of(2026, 12, 15, 23, 30).atZone(zone).toInstant().toEpochMilli()
@@ -69,5 +74,123 @@ class ExampleUnitTest {
         assertTrue(GuardWindowEvaluator.evaluate(cfg, at2330).isActiveNow)
         assertTrue(GuardWindowEvaluator.evaluate(cfg, at0215).isActiveNow)
         assertFalse(GuardWindowEvaluator.evaluate(cfg, at1400).isActiveNow)
+    }
+
+    @Test
+    fun motionGate_skipsStaticFramesUntilHeartbeatOrMotionSpike() {
+        val base = ByteArray(100) { 80 }
+        val nearIdentical = ByteArray(100) { 82 }
+        val changed = ByteArray(100) { i -> if (i < 15) 140.toByte() else 80.toByte() }
+
+        val staticPct = CostEngineeringEngine.computeChangedPixelPercent(base, nearIdentical)
+        assertEquals(0f, staticPct, 0.01f)
+        assertFalse(
+            CostEngineeringEngine.shouldRunInferenceForMotion(
+                motionPct = staticPct,
+                thresholdPct = 2.5f,
+                nowMs = 10_000L,
+                lastActiveScanMs = 5_000L,
+                heartbeatSec = 60
+            )
+        )
+        assertTrue(
+            CostEngineeringEngine.shouldRunInferenceForMotion(
+                motionPct = staticPct,
+                thresholdPct = 2.5f,
+                nowMs = 70_000L,
+                lastActiveScanMs = 5_000L,
+                heartbeatSec = 60
+            )
+        )
+
+        val changedPct = CostEngineeringEngine.computeChangedPixelPercent(base, changed)
+        assertEquals(15f, changedPct, 0.01f)
+        assertTrue(
+            CostEngineeringEngine.shouldRunInferenceForMotion(
+                motionPct = changedPct,
+                thresholdPct = 2.5f,
+                nowMs = 6_000L,
+                lastActiveScanMs = 5_000L,
+                heartbeatSec = 60
+            )
+        )
+    }
+
+    @Test
+    fun cloudEscalationPolicy_skipsCloudWhenMlKitClearOrBudgetReached() {
+        val cfg = GuardConfig(
+            aiCostMode = AiCostMode.ML_KIT_GATE_CLOUD_VERIFY,
+            maxCloudCallsPerDay = 100,
+            minCloudVerifyIntervalSec = 15
+        )
+        val okQuota = QuotaAndAiState(aiCallsToday = 10, lastCloudVerifyEpochMs = 0L)
+
+        // ML Kit clear & low motion -> skip Cloud API ($0)
+        val clearDecision = CostEngineeringEngine.evaluateCloudEscalation(
+            guardConfig = cfg,
+            quotaState = okQuota,
+            mlKitCandidateDetected = false,
+            motionPct = 3.0f,
+            nowMs = 50_000L
+        )
+        assertTrue(clearDecision is CloudEscalationDecision.SkipCloudUseLocal)
+
+        // ML Kit candidate -> escalate to Cloud verification
+        val escalateDecision = CostEngineeringEngine.evaluateCloudEscalation(
+            guardConfig = cfg,
+            quotaState = okQuota,
+            mlKitCandidateDetected = true,
+            motionPct = 3.0f,
+            nowMs = 50_000L
+        )
+        assertTrue(escalateDecision is CloudEscalationDecision.CallCloudGemini)
+
+        // Within min interval cooldown -> debounce Cloud API even on candidate
+        val debouncedDecision = CostEngineeringEngine.evaluateCloudEscalation(
+            guardConfig = cfg,
+            quotaState = okQuota.copy(lastCloudVerifyEpochMs = 45_000L),
+            mlKitCandidateDetected = true,
+            motionPct = 3.0f,
+            nowMs = 50_000L
+        )
+        assertTrue(debouncedDecision is CloudEscalationDecision.SkipCloudUseLocal)
+
+        // Daily cap exhausted -> skip Cloud API cleanly
+        val cappedDecision = CostEngineeringEngine.evaluateCloudEscalation(
+            guardConfig = cfg,
+            quotaState = okQuota.copy(aiCallsToday = 100),
+            mlKitCandidateDetected = true,
+            motionPct = 30.0f,
+            nowMs = 100_000L
+        )
+        assertTrue(cappedDecision is CloudEscalationDecision.SkipCloudUseLocal)
+    }
+
+    @Test
+    fun imouStreamPlan_autoDowngradesHdToSdAndBlocksAtHardCap() {
+        val settings = CameraSettings(
+            cloudStreamId = 0, // HD preferred
+            cloudMonthlyLimitMb = 1000.0,
+            autoDowngradeSdAtPct = 80,
+            enforceCloudQuotaCap = true
+        )
+
+        val underThreshold = CostEngineeringEngine.resolveImouCloudStreamPlan(
+            settings = settings,
+            quotaState = QuotaAndAiState(cloudMbUsed = 500.0)
+        )
+        assertEquals(ImouStreamPlan.Allowed(effectiveStreamId = 0, downgradedToSd = false, usagePct = 50.0), underThreshold)
+
+        val aboveThreshold = CostEngineeringEngine.resolveImouCloudStreamPlan(
+            settings = settings,
+            quotaState = QuotaAndAiState(cloudMbUsed = 850.0)
+        )
+        assertEquals(ImouStreamPlan.Allowed(effectiveStreamId = 1, downgradedToSd = true, usagePct = 85.0), aboveThreshold)
+
+        val blocked = CostEngineeringEngine.resolveImouCloudStreamPlan(
+            settings = settings,
+            quotaState = QuotaAndAiState(cloudMbUsed = 1005.0)
+        )
+        assertTrue(blocked is ImouStreamPlan.BlockedByQuota)
     }
 }
