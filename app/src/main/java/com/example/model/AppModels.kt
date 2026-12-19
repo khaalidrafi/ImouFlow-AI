@@ -115,7 +115,7 @@ data class GuardConfig(
 data class PhotosSyncConfig(
     val autoUploadEnabled: Boolean = false,
     val deleteLocalAfterUpload: Boolean = false,
-    val albumTitle: String = "ImouFlow AI Clips",
+    val albumTitle: String = "Imou AI Police Clips",
     val cachedAlbumId: String = "",
     val cachedAlbumTitle: String = "",
     val uploadWifiOnly: Boolean = false

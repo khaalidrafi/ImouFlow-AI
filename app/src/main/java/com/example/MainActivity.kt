@@ -192,7 +192,7 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
                 TopAppBar(
                     title = {
                         Text(
-                            text = "ImouFlow AI",
+                            text = "Imou AI Police",
                             style = MaterialTheme.typography.titleLarge
                         )
                     },

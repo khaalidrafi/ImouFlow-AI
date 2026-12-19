@@ -146,7 +146,7 @@ class AiGuardForegroundService : Service() {
 
         val notification = NotificationCompat.Builder(this, IntrusionAlertManager.CHANNEL_GUARD_SERVICE)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle("ImouFlow AI • Guard")
+            .setContentTitle("Imou AI Police • Guard")
             .setContentText(statusText)
             .setOngoing(true)
             .setContentIntent(openIntent)

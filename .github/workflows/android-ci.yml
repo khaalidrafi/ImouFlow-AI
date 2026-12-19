@@ -67,7 +67,7 @@ jobs:
       - name: Upload Debug APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ImouFlowAI-debug-apk
+          name: ImouAIPolice-debug-apk
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
@@ -89,7 +89,7 @@ jobs:
         if: ${{ secrets.RELEASE_KEYSTORE_BASE64 != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: ImouFlowAI-release-apk
+          name: ImouAIPolice-release-apk
           path: app/build/outputs/apk/release/*.apk
           if-no-files-found: error
 

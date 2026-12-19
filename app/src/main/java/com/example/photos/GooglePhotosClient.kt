@@ -147,7 +147,7 @@ class GooglePhotosClient(
             uploadToken = uploadToken,
             filename = clip.filename,
             description = buildString {
-                append("ImouFlow AI • ")
+                append("Imou AI Police • ")
                 append(clip.sourceMode)
                 if (clip.summary.isNotBlank()) {
                     append(" • ")

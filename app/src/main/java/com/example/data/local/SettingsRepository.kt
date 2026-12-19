@@ -184,7 +184,7 @@ class SettingsRepository(private val context: Context) {
         PhotosSyncConfig(
             autoUploadEnabled = prefs[Keys.PHOTOS_AUTO_UPLOAD] ?: false,
             deleteLocalAfterUpload = prefs[Keys.PHOTOS_DELETE_LOCAL] ?: false,
-            albumTitle = prefs[Keys.PHOTOS_ALBUM_TITLE] ?: "ImouFlow AI Clips",
+            albumTitle = prefs[Keys.PHOTOS_ALBUM_TITLE] ?: "Imou AI Police Clips",
             cachedAlbumId = prefs[Keys.PHOTOS_CACHED_ALBUM_ID] ?: "",
             cachedAlbumTitle = prefs[Keys.PHOTOS_CACHED_ALBUM_TITLE] ?: "",
             uploadWifiOnly = prefs[Keys.PHOTOS_UPLOAD_WIFI_ONLY] ?: false

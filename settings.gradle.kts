@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "ImouFlow AI"
+rootProject.name = "Imou AI Police"
 
 include(":app")

@@ -145,7 +145,7 @@ fun PhotosSyncSettingsCard(
                     onUpdatePhotosConfig { cfg -> cfg.copy(albumTitle = it) }
                 },
                 label = { Text("Destination Google Photos Album") },
-                placeholder = { Text("ImouFlow AI Clips (blank = library root)") },
+                placeholder = { Text("Imou AI Police Clips (blank = library root)") },
                 singleLine = true,
                 modifier = Modifier
                     .fillMaxWidth()
