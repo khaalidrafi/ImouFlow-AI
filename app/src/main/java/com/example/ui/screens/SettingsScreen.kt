@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,6 +69,7 @@ fun SettingsScreen(
     photosAuthorized: Boolean,
     quotaState: QuotaAndAiState,
     feedbackState: ActionFeedbackState,
+    rtspTestFeedback: ActionFeedbackState,
     photosFeedback: ActionFeedbackState,
     onSaveSettings: (CameraSettings) -> Unit,
     onTestRtsp: (CameraSettings) -> Unit,
@@ -315,20 +317,37 @@ fun SettingsScreen(
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
+                    val isTestingRtsp = rtspTestFeedback is ActionFeedbackState.Working
                     OutlinedButton(
-                        onClick = {
-                            val draft = buildDraft()
-                            onSaveSettings(draft)
-                            onTestRtsp(draft)
-                        },
+                        onClick = { onTestRtsp(buildDraft()) },
+                        enabled = !isTestingRtsp,
                         modifier = Modifier
                             .fillMaxWidth()
                             .minimumInteractiveComponentSize()
                             .testTag("test_rtsp_button")
                     ) {
-                        Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text("Save & Test Local RTSP Socket")
+                        if (isTestingRtsp) {
+                            CircularProgressIndicator(
+                                strokeWidth = 2.dp,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .testTag("test_rtsp_loader")
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Testing ${ip.trim().ifBlank { "camera" }}:${portText.ifBlank { "554" }}...")
+                        } else {
+                            Icon(Icons.Default.NetworkCheck, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text("Save & Test Local RTSP Socket")
+                        }
+                    }
+
+                    if (rtspTestFeedback !is ActionFeedbackState.Idle) {
+                        Spacer(modifier = Modifier.height(10.dp))
+                        FeedbackBanner(
+                            state = rtspTestFeedback,
+                            modifier = Modifier.testTag("rtsp_test_feedback_banner")
+                        )
                     }
                 }
             }

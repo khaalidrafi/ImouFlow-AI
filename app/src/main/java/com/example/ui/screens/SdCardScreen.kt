@@ -50,10 +50,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.model.SdAutoPullConfig
 import com.example.model.SdRecordSegment
 import com.example.ui.ActionFeedbackState
 import com.example.ui.SdQueryState
 import com.example.ui.components.FeedbackBanner
+import com.example.ui.components.SdAutoPullCard
 import com.example.ui.components.StatusPillBadge
 import java.time.Instant
 import java.time.LocalDate
@@ -67,8 +69,12 @@ import java.util.Locale
 fun SdCardScreen(
     sdQueryState: SdQueryState,
     sdDownloadFeedback: ActionFeedbackState,
+    sdAutoPullConfig: SdAutoPullConfig,
+    sdAutoPullFeedback: ActionFeedbackState,
     onDownloadSegment: (LocalDate, Int, Int, Int, Int) -> Unit,
     onQueryCloudRecords: (LocalDate, Int, Int, Int, Int) -> Unit,
+    onUpdateSdAutoPullConfig: ((SdAutoPullConfig) -> SdAutoPullConfig) -> Unit,
+    onRunSdAutoPullNow: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var selectedDate by remember { mutableStateOf(LocalDate.now()) }
@@ -181,6 +187,16 @@ fun SdCardScreen(
                     )
                 }
             }
+        }
+
+        // Scheduled Auto SD Card Pull Card
+        item {
+            SdAutoPullCard(
+                config = sdAutoPullConfig,
+                feedbackState = sdAutoPullFeedback,
+                onUpdateConfig = onUpdateSdAutoPullConfig,
+                onRunNow = onRunSdAutoPullNow
+            )
         }
 
         // Date & Time Range Card

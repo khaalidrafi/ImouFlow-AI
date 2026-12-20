@@ -18,6 +18,7 @@ import com.example.model.GuardWindowMode
 import com.example.model.PhotosSyncConfig
 import com.example.model.QuotaAndAiState
 import com.example.model.RoutingMode
+import com.example.model.SdAutoPullConfig
 import java.time.LocalDate
 import java.time.YearMonth
 import kotlinx.coroutines.flow.Flow
@@ -106,6 +107,16 @@ class SettingsRepository(private val context: Context) {
         val MLKIT_CLEARED_TODAY = intPreferencesKey("mlkit_cleared_today")
         val LAST_CLOUD_VERIFY_MS = longPreferencesKey("last_cloud_verify_ms")
         val TIER1_COOLDOWN_UNTIL_MS = longPreferencesKey("tier1_cooldown_until_ms")
+
+        val SD_AUTO_ENABLED = booleanPreferencesKey("sd_auto_enabled")
+        val SD_AUTO_INTERVAL_MIN = longPreferencesKey("sd_auto_interval_min")
+        val SD_AUTO_SEGMENT_MIN = intPreferencesKey("sd_auto_segment_min")
+        val SD_AUTO_DELAY_LAG_MIN = intPreferencesKey("sd_auto_delay_lag_min")
+        val SD_AUTO_WIFI_ONLY = booleanPreferencesKey("sd_auto_wifi_only")
+        val SD_AUTO_LAST_PULLED_END_MS = longPreferencesKey("sd_auto_last_pulled_end_ms")
+        val SD_AUTO_LAST_RUN_MS = longPreferencesKey("sd_auto_last_run_ms")
+        val SD_AUTO_LAST_SUMMARY = stringPreferencesKey("sd_auto_last_summary")
+        val SD_AUTO_LAST_SUCCESS = booleanPreferencesKey("sd_auto_last_success")
     }
 
     val cameraSettings: Flow<CameraSettings> = context.appSettingsDataStore.data.map { prefs ->
@@ -171,7 +182,11 @@ class SettingsRepository(private val context: Context) {
             maxCloudCallsPerDay = (prefs[Keys.GUARD_MAX_CLOUD_CALLS_DAY] ?: 150).coerceIn(10, 5000),
             minCloudVerifyIntervalSec = (prefs[Keys.GUARD_MIN_CLOUD_VERIFY_SEC] ?: 15).coerceIn(0, 180),
             cloudImageMaxDimPx = (prefs[Keys.GUARD_CLOUD_IMAGE_MAX_DIM] ?: 512).coerceIn(256, 1280),
-            primaryCloudModel = prefs[Keys.GUARD_PRIMARY_MODEL] ?: "gemini-3.5-flash-lite",
+            primaryCloudModel = when (val saved = prefs[Keys.GUARD_PRIMARY_MODEL]) {
+                "gemini-4-hydrogen" -> "gemini-helium"
+                null, "" -> "gemini-3.5-flash-lite"
+                else -> saved
+            },
             customAiPrompt = prefs[Keys.GUARD_CUSTOM_PROMPT]
                 ?: "Inspect this security frame for any person or suspicious activity (intrusion, loitering, tampering). Ignore pets, insects, and shadows.",
             tier1CooldownMinutes = (prefs[Keys.GUARD_TIER1_COOLDOWN_MIN] ?: 10).coerceIn(1, 60),
@@ -217,10 +232,25 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
+    val sdAutoPullConfig: Flow<SdAutoPullConfig> = context.appSettingsDataStore.data.map { prefs ->
+        SdAutoPullConfig(
+            enabled = prefs[Keys.SD_AUTO_ENABLED] ?: false,
+            intervalMinutes = (prefs[Keys.SD_AUTO_INTERVAL_MIN] ?: 60L).coerceAtLeast(15L),
+            segmentMinutes = (prefs[Keys.SD_AUTO_SEGMENT_MIN] ?: 5).coerceIn(1, 10),
+            delayLagMinutes = (prefs[Keys.SD_AUTO_DELAY_LAG_MIN] ?: 2).coerceIn(1, 15),
+            wifiOnly = prefs[Keys.SD_AUTO_WIFI_ONLY] ?: true,
+            lastPulledEndEpochMs = prefs[Keys.SD_AUTO_LAST_PULLED_END_MS] ?: 0L,
+            lastRunTimestampMs = prefs[Keys.SD_AUTO_LAST_RUN_MS] ?: 0L,
+            lastRunSummary = prefs[Keys.SD_AUTO_LAST_SUMMARY] ?: "",
+            lastRunSuccess = prefs[Keys.SD_AUTO_LAST_SUCCESS] ?: true
+        )
+    }
+
     suspend fun getCameraSettingsOnce(): CameraSettings = cameraSettings.first()
     suspend fun getGuardConfigOnce(): GuardConfig = guardConfig.first()
     suspend fun getPhotosSyncConfigOnce(): PhotosSyncConfig = photosSyncConfig.first()
     suspend fun getQuotaAndAiOnce(): QuotaAndAiState = quotaAndAiState.first()
+    suspend fun getSdAutoPullConfigOnce(): SdAutoPullConfig = sdAutoPullConfig.first()
 
     suspend fun updateCameraSettings(transform: (CameraSettings) -> CameraSettings) {
         val current = getCameraSettingsOnce()
@@ -287,7 +317,11 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.GUARD_MAX_CLOUD_CALLS_DAY] = updated.maxCloudCallsPerDay.coerceIn(10, 5000)
             prefs[Keys.GUARD_MIN_CLOUD_VERIFY_SEC] = updated.minCloudVerifyIntervalSec.coerceIn(0, 180)
             prefs[Keys.GUARD_CLOUD_IMAGE_MAX_DIM] = updated.cloudImageMaxDimPx.coerceIn(256, 1280)
-            prefs[Keys.GUARD_PRIMARY_MODEL] = updated.primaryCloudModel
+            prefs[Keys.GUARD_PRIMARY_MODEL] = if (updated.primaryCloudModel == "gemini-4-hydrogen") {
+                "gemini-helium"
+            } else {
+                updated.primaryCloudModel
+            }
             prefs[Keys.GUARD_CUSTOM_PROMPT] = updated.customAiPrompt.trim()
             prefs[Keys.GUARD_TIER1_COOLDOWN_MIN] = updated.tier1CooldownMinutes.coerceIn(1, 60)
             prefs[Keys.GUARD_MLKIT_CONFIDENCE] = updated.mlKitConfidenceThreshold.coerceIn(0.40f, 0.90f)
@@ -305,6 +339,22 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.PHOTOS_CACHED_ALBUM_ID] = updated.cachedAlbumId
             prefs[Keys.PHOTOS_CACHED_ALBUM_TITLE] = updated.cachedAlbumTitle
             prefs[Keys.PHOTOS_UPLOAD_WIFI_ONLY] = updated.uploadWifiOnly
+        }
+    }
+
+    suspend fun updateSdAutoPullConfig(transform: (SdAutoPullConfig) -> SdAutoPullConfig) {
+        val current = getSdAutoPullConfigOnce()
+        val updated = transform(current)
+        context.appSettingsDataStore.edit { prefs ->
+            prefs[Keys.SD_AUTO_ENABLED] = updated.enabled
+            prefs[Keys.SD_AUTO_INTERVAL_MIN] = updated.intervalMinutes.coerceAtLeast(15L)
+            prefs[Keys.SD_AUTO_SEGMENT_MIN] = updated.segmentMinutes.coerceIn(1, 10)
+            prefs[Keys.SD_AUTO_DELAY_LAG_MIN] = updated.delayLagMinutes.coerceIn(1, 15)
+            prefs[Keys.SD_AUTO_WIFI_ONLY] = updated.wifiOnly
+            prefs[Keys.SD_AUTO_LAST_PULLED_END_MS] = updated.lastPulledEndEpochMs
+            prefs[Keys.SD_AUTO_LAST_RUN_MS] = updated.lastRunTimestampMs
+            prefs[Keys.SD_AUTO_LAST_SUMMARY] = updated.lastRunSummary
+            prefs[Keys.SD_AUTO_LAST_SUCCESS] = updated.lastRunSuccess
         }
     }
 

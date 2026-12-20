@@ -1,5 +1,6 @@
 package com.example.photos
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
@@ -7,12 +8,15 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.util.Log
 import com.example.data.local.ClipHistoryRepository
 import com.example.data.local.SettingsRepository
 import com.example.media.LocalDeleteResult
 import com.example.media.MediaStoreClipSaver
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -56,6 +60,7 @@ class GooglePhotosClient(
     private val mediaStoreClipSaver: MediaStoreClipSaver
 ) {
     companion object {
+        private const val TAG = "GooglePhotosClient"
         const val SCOPE_PHOTOS_APPEND = "https://www.googleapis.com/auth/photoslibrary.appendonly"
         private const val UPLOADS_ENDPOINT = "https://photoslibrary.googleapis.com/v1/uploads"
         private const val ALBUMS_ENDPOINT = "https://photoslibrary.googleapis.com/v1/albums"
@@ -81,6 +86,42 @@ class GooglePhotosClient(
             .getAuthorizationResultFromIntent(data)
         return result.accessToken
             ?: throw PhotosApiException("Google Photos OAuth did not return an access token.")
+    }
+
+    fun diagnoseConsentFailure(resultCode: Int, data: Intent?): String {
+        if (data != null) {
+            try {
+                Identity.getAuthorizationClient(context).getAuthorizationResultFromIntent(data)
+            } catch (e: ApiException) {
+                val statusName = CommonStatusCodes.getStatusCodeString(e.statusCode)
+                Log.w(TAG, "Photos OAuth failed: resultCode=$resultCode, status=${e.statusCode} ($statusName)", e)
+                return when (e.statusCode) {
+                    CommonStatusCodes.DEVELOPER_ERROR ->
+                        "Google Photos OAuth error 10 (DEVELOPER_ERROR): APK signing SHA-1 or package name doesn't match the OAuth client."
+                    12500 ->
+                        "Google Photos OAuth error 12500 (SIGN_IN_FAILED): Verify this Google account is added as a Test User and Photos Library API is enabled."
+                    12501 ->
+                        "Google Photos authorization cancelled (code 12501). If you selected an account and it closed immediately, check the APK's SHA-1 fingerprint and OAuth Test User list."
+                    CommonStatusCodes.NETWORK_ERROR ->
+                        "Google Photos OAuth network error (${e.statusCode}). Check internet connectivity and try again."
+                    CommonStatusCodes.API_NOT_CONNECTED ->
+                        "Google Photos API unavailable (code ${e.statusCode}). Ensure Google Play services is updated and Photos Library API is enabled."
+                    else ->
+                        "Google Photos OAuth failed (code ${e.statusCode}: $statusName). Check APK SHA-1, OAuth Test Users, and Photos Library API."
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Photos OAuth unexpected error: resultCode=$resultCode", e)
+                return "Google Photos authorization failed (result $resultCode): ${e.localizedMessage ?: e.javaClass.simpleName}"
+            }
+        }
+
+        val codeLabel = when (resultCode) {
+            Activity.RESULT_CANCELED -> "RESULT_CANCELED (0)"
+            Activity.RESULT_OK -> "RESULT_OK (-1)"
+            else -> "code $resultCode"
+        }
+        Log.w(TAG, "Photos OAuth returned no intent data ($codeLabel)")
+        return "Google Photos authorization did not complete ($codeLabel). If it closed right after picking your account, check: (1) APK signing SHA-1 matches the OAuth client, (2) your account is an OAuth Test User, and (3) Google Photos Library API is enabled."
     }
 
     suspend fun requestAccessToken(): String = suspendCancellableCoroutine { cont ->

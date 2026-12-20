@@ -146,6 +146,19 @@ data class SdRecordSegment(
     val sizeKb: Long = 0L
 )
 
+@Serializable
+data class SdAutoPullConfig(
+    val enabled: Boolean = false,
+    val intervalMinutes: Long = 60L,
+    val segmentMinutes: Int = 5,
+    val delayLagMinutes: Int = 2,
+    val wifiOnly: Boolean = true,
+    val lastPulledEndEpochMs: Long = 0L,
+    val lastRunTimestampMs: Long = 0L,
+    val lastRunSummary: String = "",
+    val lastRunSuccess: Boolean = true
+)
+
 data class GuardRuntimeStatus(
     val monitorState: GuardMonitorState = GuardMonitorState.STOPPED,
     val activeAiTier: AiTier = AiTier.STANDBY,

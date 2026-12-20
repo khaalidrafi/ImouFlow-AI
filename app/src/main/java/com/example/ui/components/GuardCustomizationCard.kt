@@ -41,7 +41,7 @@ import kotlin.math.roundToInt
 
 private val geminiModelOptions = listOf(
     "gemini-3.5-flash-lite" to "3.5 Flash-Lite (Cheapest)",
-    "gemini-4-hydrogen" to "4 Hydrogen",
+    "gemini-helium" to "Gemini Helium",
     "gemini-3.8-flash" to "3.8 Flash"
 )
 

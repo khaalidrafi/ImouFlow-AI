@@ -1,25 +1,9 @@
 package com.example.media
 
 import android.content.Context
-import android.net.Uri
-import android.os.Looper
 import android.util.Log
 import androidx.annotation.OptIn
-import androidx.media3.common.MediaItem
-import androidx.media3.common.util.Clock
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.DefaultHttpDataSource
-import androidx.media3.exoplayer.hls.HlsMediaSource
-import androidx.media3.exoplayer.rtsp.RtspMediaSource
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.exoplayer.source.MediaSource
-import androidx.media3.transformer.Composition
-import androidx.media3.transformer.DefaultDecoderFactory
-import androidx.media3.transformer.EditedMediaItem
-import androidx.media3.transformer.ExoPlayerAssetLoader
-import androidx.media3.transformer.ExportException
-import androidx.media3.transformer.ExportResult
-import androidx.media3.transformer.Transformer
 import com.example.data.local.ClipHistoryEntity
 import com.example.data.local.ClipHistoryRepository
 import com.example.data.local.SettingsRepository
@@ -31,13 +15,7 @@ import java.io.File
 import java.net.URLEncoder
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeout
 
 data class CaptureOutcome(
     val clipId: Long,
@@ -62,9 +40,12 @@ class ClipCaptureEngine(
         private const val TAG = "ClipCaptureEngine"
         private val FILE_TS_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss")
 
+        private fun encodeRtspComponent(raw: String): String =
+            URLEncoder.encode(raw, "UTF-8").replace("+", "%20")
+
         fun buildLiveRtspUrl(settings: CameraSettings, subtypeOverride: Int? = null): String {
-            val encodedUser = URLEncoder.encode(settings.rtspUsername.ifBlank { "admin" }, "UTF-8")
-            val encodedPass = URLEncoder.encode(settings.safetyCode, "UTF-8")
+            val encodedUser = encodeRtspComponent(settings.rtspUsername.ifBlank { "admin" })
+            val encodedPass = encodeRtspComponent(settings.safetyCode)
             val subtype = subtypeOverride ?: settings.streamSubtype
             return "rtsp://$encodedUser:$encodedPass@${settings.cameraIp}:${settings.rtspPort}" +
                 "/cam/realmonitor?channel=1&subtype=$subtype"
@@ -76,8 +57,8 @@ class ClipCaptureEngine(
             endTimeParam: String,
             subtypeOverride: Int? = null
         ): String {
-            val encodedUser = URLEncoder.encode(settings.rtspUsername.ifBlank { "admin" }, "UTF-8")
-            val encodedPass = URLEncoder.encode(settings.safetyCode, "UTF-8")
+            val encodedUser = encodeRtspComponent(settings.rtspUsername.ifBlank { "admin" })
+            val encodedPass = encodeRtspComponent(settings.safetyCode)
             val subtype = subtypeOverride ?: settings.streamSubtype
             return "rtsp://$encodedUser:$encodedPass@${settings.cameraIp}:${settings.rtspPort}" +
                 "/cam/playback?channel=1&subtype=$subtype&starttime=$startTimeParam&endtime=$endTimeParam"
@@ -174,22 +155,44 @@ class ClipCaptureEngine(
         estimatedDurationSec: Int
     ): CaptureOutcome {
         validateRtspSettings(settings)
-        val url = buildPlaybackRtspUrl(settings, startTimeParam, endTimeParam)
         val safeStamp = startTimeParam.replace("_", "-").let { raw ->
             if (raw.length >= 19) "${raw.substring(0, 10)}_${raw.substring(11)}" else raw
         }
         val filename = "${settings.sdFilePrefix}_$safeStamp.mp4"
-        return captureFromRtsp(
-            settings = settings,
-            rtspUrl = url,
-            filename = filename,
-            sourceMode = "RTSP SD Playback",
-            durationSec = estimatedDurationSec.coerceIn(5, 600),
-            aiTierUsed = "None",
-            summary = "SD card playback $startTimeParam to $endTimeParam",
-            suspicious = false,
-            applyClipping = estimatedDurationSec in 5..600
-        )
+        // Imou/Dahua cameras record the main stream (subtype=0) to SD card; fall back to subtype=1 if needed.
+        val mainUrl = buildPlaybackRtspUrl(settings, startTimeParam, endTimeParam, subtypeOverride = 0)
+        return try {
+            captureFromRtsp(
+                settings = settings,
+                rtspUrl = mainUrl,
+                filename = filename,
+                sourceMode = "RTSP SD Playback",
+                durationSec = estimatedDurationSec.coerceIn(5, 600),
+                aiTierUsed = "None",
+                summary = "SD card playback $startTimeParam to $endTimeParam",
+                suspicious = false,
+                preferHd = true
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (firstError: Exception) {
+            val lower = firstError.message.orEmpty().lowercase()
+            if ("401" in lower || "unauthorized" in lower || "timeout" in lower || "refused" in lower) {
+                throw firstError
+            }
+            val subUrl = buildPlaybackRtspUrl(settings, startTimeParam, endTimeParam, subtypeOverride = 1)
+            captureFromRtsp(
+                settings = settings,
+                rtspUrl = subUrl,
+                filename = filename,
+                sourceMode = "RTSP SD Playback",
+                durationSec = estimatedDurationSec.coerceIn(5, 600),
+                aiTierUsed = "None",
+                summary = "SD card playback (SD sub) $startTimeParam to $endTimeParam",
+                suspicious = false,
+                preferHd = false
+            )
+        }
     }
 
     suspend fun captureEvidenceClipRtsp(
@@ -238,7 +241,7 @@ class ClipCaptureEngine(
         aiTierUsed: String,
         summary: String,
         suspicious: Boolean,
-        applyClipping: Boolean = true
+        preferHd: Boolean = (settings.streamSubtype == 0)
     ): CaptureOutcome {
         validateRtspSettings(settings)
         val tempFile = File(context.cacheDir, "tmp_$filename")
@@ -251,7 +254,7 @@ class ClipCaptureEngine(
                 rtspTimeoutMs = settings.rtspTimeoutSec * 1000L,
                 durationSec = durationSec,
                 outputFile = tempFile,
-                applyClipping = applyClipping
+                preferHd = preferHd
             )
             val saved = mediaStoreClipSaver.saveMp4ToDcim(tempFile, filename, settings.dcimSubfolder)
             val clipId = clipHistoryRepository.recordClip(
@@ -300,7 +303,7 @@ class ClipCaptureEngine(
                 rtspTimeoutMs = settings.rtspTimeoutSec * 1000L,
                 durationSec = durationSec,
                 outputFile = tempFile,
-                applyClipping = true
+                preferHd = (settings.cloudStreamId == 0)
             )
             val saved = mediaStoreClipSaver.saveMp4ToDcim(tempFile, filename, settings.dcimSubfolder)
             val estimatedTransferMb = (saved.sizeBytes * 1.12) / (1024.0 * 1024.0)
@@ -367,72 +370,17 @@ class ClipCaptureEngine(
         rtspTimeoutMs: Long,
         durationSec: Int,
         outputFile: File,
-        applyClipping: Boolean
+        preferHd: Boolean
     ) {
-        val timeoutMs = (durationSec * 1000L) + 25_000L
-        withTimeout(timeoutMs) {
-            withContext(Dispatchers.Main) {
-                suspendCancellableCoroutine<Unit> { cont ->
-                    val mediaSourceFactory: MediaSource.Factory = if (isRtsp) {
-                        RtspMediaSource.Factory()
-                            .setForceUseRtpTcp(forceRtpTcp)
-                            .setTimeoutMs(rtspTimeoutMs)
-                    } else {
-                        val httpFactory = DefaultHttpDataSource.Factory()
-                            .setConnectTimeoutMs(12_000)
-                            .setReadTimeoutMs(15_000)
-                            .setAllowCrossProtocolRedirects(true)
-                        if (streamUrl.contains(".m3u8", ignoreCase = true)) {
-                            HlsMediaSource.Factory(httpFactory)
-                        } else {
-                            DefaultMediaSourceFactory(context).setDataSourceFactory(httpFactory)
-                        }
-                    }
-
-                    val assetLoaderFactory = ExoPlayerAssetLoader.Factory(
-                        context,
-                        DefaultDecoderFactory.Builder(context).build(),
-                        Clock.DEFAULT,
-                        mediaSourceFactory
-                    )
-                    val transformer = Transformer.Builder(context)
-                        .setLooper(Looper.getMainLooper())
-                        .setAssetLoaderFactory(assetLoaderFactory)
-                        .build()
-
-                    val listener = object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                            if (cont.isActive) cont.resume(Unit)
-                        }
-
-                        override fun onError(
-                            composition: Composition,
-                            exportResult: ExportResult,
-                            exportException: ExportException
-                        ) {
-                            if (cont.isActive) cont.resumeWithException(exportException)
-                        }
-                    }
-                    transformer.addListener(listener)
-
-                    val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(streamUrl))
-                    if (applyClipping) {
-                        mediaItemBuilder.setClippingConfiguration(
-                            MediaItem.ClippingConfiguration.Builder()
-                                .setStartPositionMs(0L)
-                                .setEndPositionMs(durationSec * 1000L)
-                                .build()
-                        )
-                    }
-                    val editedMediaItem = EditedMediaItem.Builder(mediaItemBuilder.build()).build()
-
-                    cont.invokeOnCancellation {
-                        runCatching { transformer.cancel() }
-                    }
-
-                    transformer.start(editedMediaItem, outputFile.absolutePath)
-                }
-            }
-        }
+        LiveStreamMp4Recorder.recordToMp4(
+            context = context,
+            streamUrl = streamUrl,
+            isRtsp = isRtsp,
+            forceRtpTcp = forceRtpTcp,
+            rtspTimeoutMs = rtspTimeoutMs,
+            durationSec = durationSec,
+            preferHd = preferHd,
+            outputFile = outputFile
+        )
     }
 }

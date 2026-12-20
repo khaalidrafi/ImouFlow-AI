@@ -80,7 +80,8 @@ class HybridAiAnalyzer(
 
     private fun getOrCreateModel(modelName: String): GenerativeModel {
         val sanitized = when (modelName) {
-            "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite" -> modelName
+            "gemini-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite" -> modelName
+            "gemini-4-hydrogen" -> "gemini-helium"
             else -> "gemini-3.5-flash-lite"
         }
         val level = if (sanitized == "gemini-3.5-flash-lite") {

@@ -142,7 +142,10 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
     val captureFeedback by viewModel.captureFeedback.collectAsStateWithLifecycle()
     val sdQueryState by viewModel.sdQueryState.collectAsStateWithLifecycle()
     val sdDownloadFeedback by viewModel.sdDownloadFeedback.collectAsStateWithLifecycle()
+    val sdAutoPullConfig by viewModel.sdAutoPullConfig.collectAsStateWithLifecycle()
+    val sdAutoPullFeedback by viewModel.sdAutoPullFeedback.collectAsStateWithLifecycle()
     val settingsTestFeedback by viewModel.settingsTestFeedback.collectAsStateWithLifecycle()
+    val rtspTestFeedback by viewModel.rtspTestFeedback.collectAsStateWithLifecycle()
     val photosFeedback by viewModel.photosFeedback.collectAsStateWithLifecycle()
     val livePreviewState by viewModel.livePreviewState.collectAsStateWithLifecycle()
 
@@ -153,7 +156,7 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         viewModel.onPhotosConsentResult(
-            resultOk = result.resultCode == Activity.RESULT_OK,
+            resultCode = result.resultCode,
             data = result.data
         )
     }
@@ -166,6 +169,7 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
 
     LaunchedEffect(pendingPhotosConsentSender) {
         val sender = pendingPhotosConsentSender ?: return@LaunchedEffect
+        viewModel.consumePhotosConsentSender()
         photosConsentLauncher.launch(IntentSenderRequest.Builder(sender).build())
     }
 
@@ -298,8 +302,12 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
                             SdCardScreen(
                                 sdQueryState = sdQueryState,
                                 sdDownloadFeedback = sdDownloadFeedback,
+                                sdAutoPullConfig = sdAutoPullConfig,
+                                sdAutoPullFeedback = sdAutoPullFeedback,
                                 onDownloadSegment = viewModel::downloadSdSegment,
-                                onQueryCloudRecords = viewModel::queryCloudSdRecords
+                                onQueryCloudRecords = viewModel::queryCloudSdRecords,
+                                onUpdateSdAutoPullConfig = viewModel::updateSdAutoPullConfig,
+                                onRunSdAutoPullNow = viewModel::triggerSdAutoPullNow
                             )
                         }
                         composable<AppRoute.AiGuard> {
@@ -320,6 +328,7 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
                                 photosAuthorized = photosAuthorized,
                                 quotaState = quotaState,
                                 feedbackState = settingsTestFeedback,
+                                rtspTestFeedback = rtspTestFeedback,
                                 photosFeedback = photosFeedback,
                                 onSaveSettings = viewModel::saveCameraSettings,
                                 onTestRtsp = viewModel::testRtspConnection,

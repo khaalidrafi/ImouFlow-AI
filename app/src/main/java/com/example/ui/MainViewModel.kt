@@ -1,5 +1,6 @@
 package com.example.ui
 
+import android.app.Activity
 import android.app.Application
 import android.content.Intent
 import android.content.IntentSender
@@ -21,11 +22,16 @@ import com.example.model.GuardWindowMode
 import com.example.model.PhotosSyncConfig
 import com.example.model.QuotaAndAiState
 import com.example.model.RoutingMode
+import com.example.model.SdAutoPullConfig
 import com.example.model.SdRecordSegment
 import com.example.photos.PhotosConsentRequiredException
 import com.example.work.CaptureWorker
+import com.example.work.SdAutoPullWorker
+import java.net.ConnectException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.time.Duration
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -91,6 +97,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val quotaAndAiState: StateFlow<QuotaAndAiState> = settingsRepo.quotaAndAiState
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), QuotaAndAiState())
 
+    val sdAutoPullConfig: StateFlow<SdAutoPullConfig> = settingsRepo.sdAutoPullConfig
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), SdAutoPullConfig())
+
     val guardRuntimeStatus: StateFlow<GuardRuntimeStatus> = GuardRuntimeBus.status
 
     val clipHistory: StateFlow<List<ClipHistoryEntity>> = historyRepo.clips
@@ -105,8 +114,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _sdDownloadFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
     val sdDownloadFeedback: StateFlow<ActionFeedbackState> = _sdDownloadFeedback.asStateFlow()
 
+    private val _sdAutoPullFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
+    val sdAutoPullFeedback: StateFlow<ActionFeedbackState> = _sdAutoPullFeedback.asStateFlow()
+
     private val _settingsTestFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
     val settingsTestFeedback: StateFlow<ActionFeedbackState> = _settingsTestFeedback.asStateFlow()
+
+    private val _rtspTestFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
+    val rtspTestFeedback: StateFlow<ActionFeedbackState> = _rtspTestFeedback.asStateFlow()
 
     private val _photosFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
     val photosFeedback: StateFlow<ActionFeedbackState> = _photosFeedback.asStateFlow()
@@ -124,6 +139,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val livePreviewState: StateFlow<LivePreviewState> = _livePreviewState.asStateFlow()
 
     private var captureWorkObserverJob: Job? = null
+    private var sdAutoPullObserverJob: Job? = null
     private var pendingUploadRequest: PendingPhotosUploadRequest? = null
     private var pendingDeleteClipId: Long? = null
 
@@ -230,11 +246,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun onPhotosConsentResult(resultOk: Boolean, data: Intent?) {
+    fun consumePhotosConsentSender() {
         _pendingPhotosConsentSender.value = null
-        if (!resultOk || data == null) {
+    }
+
+    fun onPhotosConsentResult(resultCode: Int, data: Intent?) {
+        _pendingPhotosConsentSender.value = null
+        if (resultCode != Activity.RESULT_OK || data == null) {
             pendingUploadRequest = null
-            _photosFeedback.value = ActionFeedbackState.Error("Google Photos authorization was cancelled.")
+            _photosAuthorized.value = false
+            _photosFeedback.value = ActionFeedbackState.Error(
+                photosClient.diagnoseConsentFailure(resultCode, data)
+            )
             return
         }
         viewModelScope.launch {
@@ -255,8 +278,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                _photosAuthorized.value = false
                 _photosFeedback.value = ActionFeedbackState.Error(
-                    e.localizedMessage ?: "Failed to read Google Photos authorization token."
+                    photosClient.diagnoseConsentFailure(resultCode, data)
                 )
             }
         }
@@ -469,6 +493,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun updateSdAutoPullConfig(transform: (SdAutoPullConfig) -> SdAutoPullConfig) {
+        viewModelScope.launch {
+            val previous = settingsRepo.getSdAutoPullConfigOnce()
+            settingsRepo.updateSdAutoPullConfig(transform)
+            val updated = settingsRepo.getSdAutoPullConfigOnce()
+            if (previous.enabled != updated.enabled ||
+                previous.intervalMinutes != updated.intervalMinutes ||
+                previous.wifiOnly != updated.wifiOnly
+            ) {
+                scheduler.applySdAutoPullSchedule(updated)
+            }
+        }
+    }
+
+    fun triggerSdAutoPullNow() {
+        val segMin = sdAutoPullConfig.value.segmentMinutes
+        val workId = scheduler.triggerSdAutoPullNow()
+        _sdAutoPullFeedback.value = ActionFeedbackState.Working(
+            "Pulling last ${segMin}m from camera SD card via RTSP..."
+        )
+        sdAutoPullObserverJob?.cancel()
+        sdAutoPullObserverJob = viewModelScope.launch {
+            scheduler.observeWorkInfo(workId).collect { info ->
+                when (info?.state) {
+                    WorkInfo.State.SUCCEEDED -> {
+                        val summary = info.outputData.getString(SdAutoPullWorker.KEY_SUMMARY)
+                            ?: "SD card auto pull completed."
+                        _sdAutoPullFeedback.value = ActionFeedbackState.Success(summary)
+                    }
+                    WorkInfo.State.FAILED -> {
+                        val err = info.outputData.getString(SdAutoPullWorker.KEY_ERROR_MSG)
+                            ?: "SD card auto pull failed."
+                        _sdAutoPullFeedback.value = ActionFeedbackState.Error(err)
+                    }
+                    WorkInfo.State.CANCELLED -> {
+                        _sdAutoPullFeedback.value = ActionFeedbackState.Idle
+                    }
+                    else -> Unit
+                }
+            }
+        }
+    }
+
     fun updateGuardConfig(transform: (GuardConfig) -> GuardConfig) {
         viewModelScope.launch {
             settingsRepo.updateGuardConfig(transform)
@@ -513,21 +580,43 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun testRtspConnection(settings: CameraSettings) {
         viewModelScope.launch {
-            _settingsTestFeedback.value = ActionFeedbackState.Working("Probing ${settings.cameraIp}:${settings.rtspPort}...")
+            val host = settings.cameraIp.trim()
+            val port = settings.rtspPort
+            val timeoutSec = settings.rtspTimeoutSec.coerceIn(3, 15)
+            _rtspTestFeedback.value = ActionFeedbackState.Working(
+                "Saving settings & probing TCP $host:$port (up to ${timeoutSec}s)..."
+            )
             try {
                 requireRtspConfigured(settings)
-                val reachable = probeTcpPort(settings.cameraIp, settings.rtspPort)
-                if (reachable) {
-                    _settingsTestFeedback.value = ActionFeedbackState.Success(
-                        "TCP connection to ${settings.cameraIp}:${settings.rtspPort} succeeded!"
+                settingsRepo.updateCameraSettings { settings }
+                imouApi.clearHlsCache()
+                scheduler.applySchedule(settings.scheduleIntervalMinutes, settings.scheduleWifiOnly)
+
+                val probe = probeTcpPortDetailed(host, port, timeoutSec * 1000)
+                _rtspTestFeedback.value = if (probe.isSuccess) {
+                    val ms = probe.getOrThrow()
+                    ActionFeedbackState.Success(
+                        "Saved & reachable! TCP handshake to $host:$port succeeded in ${ms}ms. Ready for live stream & guard."
                     )
                 } else {
-                    _settingsTestFeedback.value = ActionFeedbackState.Error(
-                        "Cannot reach ${settings.cameraIp}:${settings.rtspPort}. Verify phone is on same LAN."
-                    )
+                    val reason = when (val err = probe.exceptionOrNull()) {
+                        is UnknownHostException ->
+                            "Could not resolve host '$host'. Check the camera IP address."
+                        is SocketTimeoutException ->
+                            "Timed out after ${timeoutSec}s reaching $host:$port. Ensure phone & camera are on the same Wi-Fi/LAN."
+                        is ConnectException ->
+                            "Connection refused at $host:$port. Confirm RTSP is enabled on the camera and port is correct."
+                        else ->
+                            err?.localizedMessage ?: "Unable to connect to $host:$port."
+                    }
+                    ActionFeedbackState.Error("Saved settings, but RTSP socket test failed: $reason")
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _settingsTestFeedback.value = ActionFeedbackState.Error(e.localizedMessage ?: "RTSP test failed")
+                _rtspTestFeedback.value = ActionFeedbackState.Error(
+                    e.localizedMessage ?: "RTSP test failed."
+                )
             }
         }
     }
@@ -576,13 +665,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private suspend fun probeTcpPort(host: String, port: Int): Boolean = withContext(Dispatchers.IO) {
+    private suspend fun probeTcpPort(host: String, port: Int): Boolean =
+        probeTcpPortDetailed(host, port, 3_000).isSuccess
+
+    private suspend fun probeTcpPortDetailed(
+        host: String,
+        port: Int,
+        timeoutMs: Int
+    ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
+            val startNs = System.nanoTime()
             Socket().use { socket ->
-                socket.connect(InetSocketAddress(host.trim(), port), 3_000)
-                true
+                socket.connect(InetSocketAddress(host.trim(), port), timeoutMs)
             }
-        }.getOrDefault(false)
+            ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        }
     }
 }
 
