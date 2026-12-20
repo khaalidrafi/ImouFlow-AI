@@ -73,6 +73,7 @@ jobs:
         run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --stacktrace
 
       - name: Build Debug APK
+        id: debug-apk
         run: ./gradlew :app:assembleDebug --stacktrace
 
       - name: Upload Debug APK Artifact
@@ -103,7 +104,9 @@ jobs:
         run: printf '%s' "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "${{ github.workspace }}/my-upload-key.jks"
 
       - name: Build Signed Release APK
+        id: release-apk
         if: steps.release-config.outputs.enabled == 'true'
+        continue-on-error: true
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
@@ -111,7 +114,7 @@ jobs:
         run: ./gradlew :app:assembleRelease --stacktrace
 
       - name: Upload Signed Release APK Artifact
-        if: steps.release-config.outputs.enabled == 'true'
+        if: steps.release-config.outputs.enabled == 'true' && steps.release-apk.outcome == 'success'
         uses: actions/upload-artifact@v4
         with:
           name: ImouAIPolice-release-apk
@@ -119,22 +122,25 @@ jobs:
           if-no-files-found: error
 
       - name: Stage APK files for GitHub Release
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.debug-apk.outcome == 'success'
         run: |
+          rm -rf release-assets
           mkdir -p release-assets
           cp app/build/outputs/apk/debug/app-debug.apk release-assets/ImouAIPolice-debug.apk
           if [ -f app/build/outputs/apk/release/app-release.apk ]; then
             cp app/build/outputs/apk/release/app-release.apk release-assets/ImouAIPolice-release.apk
           fi
+          ls -lh release-assets/
 
       - name: Publish GitHub Release
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && steps.debug-apk.outcome == 'success'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'latest' }}
-          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Imou AI Police {0}', github.ref_name) || 'Imou AI Police (Latest Build)' }}
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('build-{0}', github.run_number) }}
+          name: ${{ startsWith(github.ref, 'refs/tags/') && format('Imou AI Police {0}', github.ref_name) || format('Imou AI Police (Build #{0})', github.run_number) }}
           generate_release_notes: true
           make_latest: 'true'
+          fail_on_unmatched_files: true
           files: release-assets/*.apk
 
       - name: Clean up temporary release keystore
