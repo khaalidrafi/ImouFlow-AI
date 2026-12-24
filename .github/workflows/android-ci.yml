@@ -70,7 +70,7 @@ jobs:
           fi
 
       - name: Run Unit Tests
-        run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --stacktrace
+        run: ./gradlew :app:testDebugUnitTest --tests "com.example.ExampleUnitTest" --tests "com.example.RtspSdpSanitizingProxyTest" --tests "com.example.SdAndCaptureLogicTest" --stacktrace
 
       - name: Build Debug APK
         id: debug-apk

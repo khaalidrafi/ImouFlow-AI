@@ -6,12 +6,18 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.example.ImouClipSyncApp
+import com.example.model.SdAutoPullConfig
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
+
+sealed interface SdPullWindowPlan {
+    data class CaughtUp(val previousEndEpochMs: Long) : SdPullWindowPlan
+    data class Pull(val startEpochMs: Long, val endEpochMs: Long, val durationSec: Int) : SdPullWindowPlan
+}
 
 /**
  * Periodically (or manually) pulls the newest recorded SD card window over local LAN RTSP
@@ -29,9 +35,43 @@ class SdAutoPullWorker(
         const val KEY_PHOTOS_UPLOADED = "sd_photos_uploaded"
         const val KEY_ERROR_MSG = "sd_error_msg"
         private const val TAG = "SdAutoPullWorker"
-        private const val MIN_GAP_MS = 15_000L
+        const val MIN_GAP_MS = 15_000L
         private val RTSP_TIME_FMT = DateTimeFormatter.ofPattern("yyyy_MM_dd_HH_mm_ss", Locale.US)
         private val DISPLAY_TIME_FMT = DateTimeFormatter.ofPattern("HH:mm", Locale.US)
+
+        fun computeSdPullWindow(
+            config: SdAutoPullConfig,
+            nowMs: Long,
+            isManual: Boolean
+        ): SdPullWindowPlan {
+            val segmentMs = config.segmentMinutes.coerceIn(1, 10) * 60_000L
+            val lagMs = config.delayLagMinutes.coerceIn(1, 15) * 60_000L
+            val targetEndMs = nowMs - lagMs
+
+            val windowStartMs: Long
+            val windowEndMs: Long
+            if (isManual) {
+                windowEndMs = targetEndMs
+                windowStartMs = targetEndMs - segmentMs
+            } else {
+                val previousEnd = config.lastPulledEndEpochMs
+                if (previousEnd in 1 until targetEndMs && (targetEndMs - previousEnd) < MIN_GAP_MS) {
+                    return SdPullWindowPlan.CaughtUp(previousEnd)
+                }
+                if (previousEnd >= targetEndMs) {
+                    return SdPullWindowPlan.CaughtUp(previousEnd)
+                }
+                windowStartMs = if (previousEnd in (targetEndMs - 24L * 3600_000L) until targetEndMs) {
+                    previousEnd
+                } else {
+                    targetEndMs - segmentMs
+                }
+                windowEndMs = minOf(targetEndMs, windowStartMs + segmentMs)
+            }
+
+            val durationSec = ((windowEndMs - windowStartMs) / 1000L).toInt().coerceIn(5, 600)
+            return SdPullWindowPlan.Pull(windowStartMs, windowEndMs, durationSec)
+        }
     }
 
     override suspend fun doWork(): Result {
@@ -50,33 +90,19 @@ class SdAutoPullWorker(
             return Result.success(workDataOf(KEY_SUMMARY to "Auto SD pull disabled."))
         }
 
-        val segmentMs = cfg.segmentMinutes.coerceIn(1, 10) * 60_000L
-        val lagMs = cfg.delayLagMinutes.coerceIn(1, 15) * 60_000L
-        val targetEndMs = nowMs - lagMs
-
-        val windowStartMs: Long
-        val windowEndMs: Long
-        if (isManual) {
-            windowEndMs = targetEndMs
-            windowStartMs = targetEndMs - segmentMs
-        } else {
-            val previousEnd = cfg.lastPulledEndEpochMs
-            if (previousEnd in 1 until targetEndMs && (targetEndMs - previousEnd) < MIN_GAP_MS) {
-                val msg = "Already caught up through ${formatClock(previousEnd)}."
-                settingsRepo.updateSdAutoPullConfig {
-                    it.copy(lastRunTimestampMs = nowMs, lastRunSummary = msg, lastRunSuccess = true)
-                }
-                return Result.success(workDataOf(KEY_SUMMARY to msg))
+        val plan = computeSdPullWindow(cfg, nowMs, isManual)
+        if (plan is SdPullWindowPlan.CaughtUp) {
+            val msg = "Already caught up through ${formatClock(plan.previousEndEpochMs)}."
+            settingsRepo.updateSdAutoPullConfig {
+                it.copy(lastRunTimestampMs = nowMs, lastRunSummary = msg, lastRunSuccess = true)
             }
-            windowStartMs = if (previousEnd in (targetEndMs - 24L * 3600_000L) until targetEndMs) {
-                previousEnd
-            } else {
-                targetEndMs - segmentMs
-            }
-            windowEndMs = minOf(targetEndMs, windowStartMs + segmentMs)
+            return Result.success(workDataOf(KEY_SUMMARY to msg))
         }
 
-        val durationSec = ((windowEndMs - windowStartMs) / 1000L).toInt().coerceIn(5, 600)
+        val pull = plan as SdPullWindowPlan.Pull
+        val windowStartMs = pull.startEpochMs
+        val windowEndMs = pull.endEpochMs
+        val durationSec = pull.durationSec
         val zone = ZoneId.systemDefault()
         val startDt = LocalDateTime.ofInstant(Instant.ofEpochMilli(windowStartMs), zone)
         val endDt = LocalDateTime.ofInstant(Instant.ofEpochMilli(windowEndMs), zone)

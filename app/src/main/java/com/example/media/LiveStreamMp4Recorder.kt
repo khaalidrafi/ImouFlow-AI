@@ -261,7 +261,7 @@ object LiveStreamMp4Recorder {
 
                     cont.invokeOnCancellation {
                         timerJob?.cancel()
-                        connectWatchdogJob?.cancel()
+                        connectWatchdogJob.cancel()
                     }
 
                     exo.setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
@@ -403,15 +403,20 @@ object LiveStreamMp4Recorder {
         val detail = rootCause?.localizedMessage?.takeIf { it.isNotBlank() }
             ?: error.localizedMessage?.takeIf { it.isNotBlank() }
             ?: codeName
-        val lower = "$codeName $detail".lowercase()
+        return formatErrorDetails(codeName, detail, isRtsp)
+    }
 
+    internal fun formatErrorDetails(codeName: String, detail: String, isRtsp: Boolean): String {
+        val lower = "$codeName $detail".lowercase()
         val hint = when {
             "401" in lower || "unauthorized" in lower ->
                 " (Check RTSP username 'admin' & Safety Code on the camera label.)"
-            "404" in lower || "not found" in lower ->
-                " (Stream path not found — for SD playback, confirm recordings exist in this time range.)"
             "454" in lower || "session not found" in lower ->
                 " (Camera closed RTSP session; try again or toggle RTP over TCP.)"
+            "404" in lower || "not found" in lower ->
+                " (Stream path not found — for SD playback, confirm recordings exist in this time range.)"
+            "fmtp" in lower ->
+                " (Camera SDP omitted fmtp parameters; retrying through local SDP proxy.)"
             "timeout" in lower || "timed out" in lower ->
                 " (Check that phone & camera are on the same LAN/Wi-Fi.)"
             "refused" in lower ->

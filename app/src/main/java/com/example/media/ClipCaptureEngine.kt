@@ -16,6 +16,8 @@ import java.net.URLEncoder
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 data class CaptureOutcome(
     val clipId: Long,
@@ -159,19 +161,24 @@ class ClipCaptureEngine(
             if (raw.length >= 19) "${raw.substring(0, 10)}_${raw.substring(11)}" else raw
         }
         val filename = "${settings.sdFilePrefix}_$safeStamp.mp4"
-        // Imou/Dahua cameras record the main stream (subtype=0) to SD card; fall back to subtype=1 if needed.
-        val mainUrl = buildPlaybackRtspUrl(settings, startTimeParam, endTimeParam, subtypeOverride = 0)
+        // Imou/Dahua cameras record the main stream (subtype=0) to SD card and often omit `a=fmtp`
+        // in `/cam/playback` SDP; route through the local SDP-sanitizing proxy (borrowing real fmtp
+        // from `/cam/realmonitor` if needed), falling back to subtype=1 if subtype=0 fails.
+        val mainPlaybackPath = "/cam/playback?channel=1&subtype=0&starttime=$startTimeParam&endtime=$endTimeParam"
+        val mainLivePath = "/cam/realmonitor?channel=1&subtype=0"
         return try {
             captureFromRtsp(
                 settings = settings,
-                rtspUrl = mainUrl,
+                rtspUrl = buildPlaybackRtspUrl(settings, startTimeParam, endTimeParam, subtypeOverride = 0),
                 filename = filename,
                 sourceMode = "RTSP SD Playback",
                 durationSec = estimatedDurationSec.coerceIn(5, 600),
                 aiTierUsed = "None",
                 summary = "SD card playback $startTimeParam to $endTimeParam",
                 suspicious = false,
-                preferHd = true
+                preferHd = true,
+                proxyPathAndQuery = mainPlaybackPath,
+                fallbackFmtpPathAndQuery = mainLivePath
             )
         } catch (e: CancellationException) {
             throw e
@@ -180,17 +187,20 @@ class ClipCaptureEngine(
             if ("401" in lower || "unauthorized" in lower || "timeout" in lower || "refused" in lower) {
                 throw firstError
             }
-            val subUrl = buildPlaybackRtspUrl(settings, startTimeParam, endTimeParam, subtypeOverride = 1)
+            val subPlaybackPath = "/cam/playback?channel=1&subtype=1&starttime=$startTimeParam&endtime=$endTimeParam"
+            val subLivePath = "/cam/realmonitor?channel=1&subtype=1"
             captureFromRtsp(
                 settings = settings,
-                rtspUrl = subUrl,
+                rtspUrl = buildPlaybackRtspUrl(settings, startTimeParam, endTimeParam, subtypeOverride = 1),
                 filename = filename,
                 sourceMode = "RTSP SD Playback",
                 durationSec = estimatedDurationSec.coerceIn(5, 600),
                 aiTierUsed = "None",
                 summary = "SD card playback (SD sub) $startTimeParam to $endTimeParam",
                 suspicious = false,
-                preferHd = false
+                preferHd = false,
+                proxyPathAndQuery = subPlaybackPath,
+                fallbackFmtpPathAndQuery = subLivePath
             )
         }
     }
@@ -241,21 +251,52 @@ class ClipCaptureEngine(
         aiTierUsed: String,
         summary: String,
         suspicious: Boolean,
-        preferHd: Boolean = (settings.streamSubtype == 0)
+        preferHd: Boolean = (settings.streamSubtype == 0),
+        proxyPathAndQuery: String? = null,
+        fallbackFmtpPathAndQuery: String? = null
     ): CaptureOutcome {
         validateRtspSettings(settings)
         val tempFile = File(context.cacheDir, "tmp_$filename")
         if (tempFile.exists()) tempFile.delete()
         try {
-            exportStreamToMp4(
-                streamUrl = rtspUrl,
-                isRtsp = true,
-                forceRtpTcp = settings.forceRtpTcp,
-                rtspTimeoutMs = settings.rtspTimeoutSec * 1000L,
-                durationSec = durationSec,
-                outputFile = tempFile,
-                preferHd = preferHd
-            )
+            if (proxyPathAndQuery != null) {
+                recordViaSanitizingProxy(
+                    settings = settings,
+                    pathAndQuery = proxyPathAndQuery,
+                    fallbackFmtpPathAndQuery = fallbackFmtpPathAndQuery,
+                    durationSec = durationSec,
+                    outputFile = tempFile,
+                    preferHd = preferHd
+                )
+            } else {
+                try {
+                    exportStreamToMp4(
+                        streamUrl = rtspUrl,
+                        isRtsp = true,
+                        forceRtpTcp = settings.forceRtpTcp,
+                        rtspTimeoutMs = settings.rtspTimeoutSec * 1000L,
+                        durationSec = durationSec,
+                        outputFile = tempFile,
+                        preferHd = preferHd
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (directError: Exception) {
+                    if (!directError.message.orEmpty().contains("fmtp", ignoreCase = true)) {
+                        throw directError
+                    }
+                    Log.w(TAG, "Direct RTSP failed with fmtp error; retrying via SDP sanitizing proxy")
+                    val subtype = if (preferHd) 0 else 1
+                    recordViaSanitizingProxy(
+                        settings = settings,
+                        pathAndQuery = "/cam/realmonitor?channel=1&subtype=$subtype",
+                        fallbackFmtpPathAndQuery = "/cam/realmonitor?channel=1&subtype=${if (subtype == 0) 1 else 0}",
+                        durationSec = durationSec,
+                        outputFile = tempFile,
+                        preferHd = preferHd
+                    )
+                }
+            }
             val saved = mediaStoreClipSaver.saveMp4ToDcim(tempFile, filename, settings.dcimSubfolder)
             val clipId = clipHistoryRepository.recordClip(
                 ClipHistoryEntity(
@@ -281,6 +322,44 @@ class ClipCaptureEngine(
             )
         } finally {
             if (tempFile.exists()) tempFile.delete()
+        }
+    }
+
+    private suspend fun recordViaSanitizingProxy(
+        settings: CameraSettings,
+        pathAndQuery: String,
+        fallbackFmtpPathAndQuery: String?,
+        durationSec: Int,
+        outputFile: File,
+        preferHd: Boolean
+    ) {
+        val proxy = withContext(Dispatchers.IO) {
+            RtspSdpSanitizingProxy(
+                host = settings.cameraIp.trim(),
+                port = settings.rtspPort,
+                username = settings.rtspUsername.ifBlank { "admin" },
+                password = settings.safetyCode,
+                pathAndQuery = pathAndQuery,
+                fallbackFmtpPathAndQuery = fallbackFmtpPathAndQuery,
+                connectTimeoutMs = settings.rtspTimeoutSec.coerceIn(5, 30) * 1000,
+                stripNonVideo = true
+            ).also { it.start() }
+        }
+        try {
+            exportStreamToMp4(
+                streamUrl = proxy.localRtspUrl,
+                isRtsp = true,
+                // Always force RTP over TCP through the loopback proxy socket
+                forceRtpTcp = true,
+                rtspTimeoutMs = settings.rtspTimeoutSec * 1000L,
+                durationSec = durationSec,
+                outputFile = outputFile,
+                preferHd = preferHd
+            )
+        } finally {
+            withContext(Dispatchers.IO) {
+                runCatching { proxy.close() }
+            }
         }
     }
 
