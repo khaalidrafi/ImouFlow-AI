@@ -258,16 +258,16 @@ class RtspSdpSanitizingProxy(
                 val payloadType = rtpmapLine.removePrefix("a=rtpmap:").substringBefore(" ").trim()
                 val encodingInfo = rtpmapLine.substringAfter(" ", "").trim()
                 val encodingName = encodingInfo.substringBefore("/").uppercase(Locale.US)
+                val fmtpPrefix = "a=fmtp:$payloadType "
                 val existingFmtpIdx = patchedLines.indexOfFirst {
-                    it.startsWith("a=fmtp:$payloadType", ignoreCase = true)
+                    it.startsWith(fmtpPrefix, ignoreCase = true)
                 }
-                val existingFmtp = if (existingFmtpIdx >= 0) patchedLines[existingFmtpIdx] else ""
-                val needsSpropEnrichment = isVideo && (
-                    (encodingName == "H264" && !existingFmtp.contains("sprop-parameter-sets", ignoreCase = true)) ||
-                        ((encodingName == "H265" || encodingName == "HEVC") &&
-                            (!existingFmtp.contains("sprop-sps", ignoreCase = true) ||
-                                !existingFmtp.contains("sprop-pps", ignoreCase = true)))
-                    )
+                val existingFmtpParams = if (existingFmtpIdx >= 0) {
+                    patchedLines[existingFmtpIdx].substring(fmtpPrefix.length).trim()
+                } else {
+                    ""
+                }
+                val needsSpropEnrichment = isVideo && !hasCompleteVideoFmtp(encodingName, existingFmtpParams)
 
                 if ((existingFmtpIdx < 0 || needsSpropEnrichment) && isVideo) {
                     val borrowedFmtp = fetchFallbackVideoFmtp(payloadType, encodingName)
@@ -344,6 +344,27 @@ class RtspSdpSanitizingProxy(
         }
     }
 
+    private fun hasCompleteVideoFmtp(encodingName: String, paramsText: String): Boolean {
+        if (paramsText.isBlank()) return false
+        val params = paramsText.split(";").mapNotNull { entry ->
+            val eq = entry.indexOf('=')
+            if (eq <= 0) null else entry.substring(0, eq).trim().lowercase(Locale.US) to entry.substring(eq + 1).trim()
+        }.toMap()
+        return when (encodingName.uppercase(Locale.US)) {
+            "H264" -> {
+                val sprop = params["sprop-parameter-sets"] ?: return false
+                val parts = sprop.split(",")
+                parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()
+            }
+            "H265", "HEVC" -> {
+                !params["sprop-vps"].isNullOrBlank() &&
+                    !params["sprop-sps"].isNullOrBlank() &&
+                    !params["sprop-pps"].isNullOrBlank()
+            }
+            else -> true
+        }
+    }
+
     private fun extractMatchingVideoFmtp(
         sdp: String,
         targetPayloadType: String,
@@ -352,6 +373,7 @@ class RtspSdpSanitizingProxy(
         val lines = sdp.replace("\r\n", "\n").replace("\r", "\n").split("\n")
         var inVideo = false
         var matchedPt: String? = null
+        var completeFallback: String? = null
         var anyVideoFmtp: String? = null
 
         for (raw in lines) {
@@ -370,17 +392,22 @@ class RtspSdpSanitizingProxy(
                     val pt = afterPrefix.substringBefore(" ").trim()
                     val params = afterPrefix.substringAfter(" ", "").trim()
                     if (params.isNotEmpty()) {
-                        if (anyVideoFmtp == null) {
-                            anyVideoFmtp = "a=fmtp:$targetPayloadType $params"
+                        val rewritten = "a=fmtp:$targetPayloadType $params"
+                        val isComplete = hasCompleteVideoFmtp(targetEncoding, params)
+                        if (pt == matchedPt && isComplete) {
+                            return rewritten
                         }
-                        if (pt == matchedPt) {
-                            return "a=fmtp:$targetPayloadType $params"
+                        if (isComplete && completeFallback == null) {
+                            completeFallback = rewritten
+                        }
+                        if (anyVideoFmtp == null) {
+                            anyVideoFmtp = rewritten
                         }
                     }
                 }
             }
         }
-        return anyVideoFmtp
+        return completeFallback ?: anyVideoFmtp
     }
 
     private fun rewriteToUpstreamUri(clientUri: String): String {

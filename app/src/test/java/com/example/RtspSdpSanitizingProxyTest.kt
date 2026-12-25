@@ -354,6 +354,175 @@ class RtspSdpSanitizingProxyTest {
         }
     }
 
+    @Test
+    fun media3Parser_acceptsSanitizedH264AndH265Sdps_includingMissingSpropVps() {
+        // Real H.264 SPS/PPS pair accepted by Media3 NalUnitUtil.parseSpsNalUnit
+        val h264Fmtp = "packetization-mode=1;profile-level-id=4d0029;sprop-parameter-sets=Z00AKeKQCgC3AQEBAQ==,aO48gA=="
+        val playbackH264 = """
+            v=0
+            o=- 1 1 IN IP4 192.168.1.42
+            s=Playback
+            c=IN IP4 192.168.1.42
+            t=0 0
+            m=video 0 RTP/AVP 96
+            a=rtpmap:96 H264/90000
+            a=control:trackID=0
+            m=audio 0 RTP/AVP 97
+            a=rtpmap:97 MPEG4-GENERIC/8000
+            a=control:trackID=1
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+        val liveH264 = """
+            v=0
+            m=video 0 RTP/AVP 96
+            a=rtpmap:96 H264/90000
+            a=fmtp:96 $h264Fmtp
+            a=control:trackID=0
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val h264Sdp = runDescribeThroughProxy(playbackH264, liveH264)
+        validateWithRealMedia3Parser(h264Sdp)
+
+        // H.265 playback missing ONLY sprop-vps (Media3 1.11.1 throws "missing sprop-vps parameter")
+        val playbackH265MissingVps = """
+            v=0
+            o=- 1 1 IN IP4 192.168.1.42
+            s=Playback
+            t=0 0
+            m=video 0 RTP/AVP 96
+            a=rtpmap:96 H265/90000
+            a=fmtp:96 sprop-sps=QgEBAWAAAAMAsAAAAwAAAwB7oAPAgBDlja5JMmuWcA==;sprop-pps=RAHA8vA8kAA=
+            a=control:trackID=0
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+        val liveH265Complete = """
+            v=0
+            m=video 0 RTP/AVP 96
+            a=rtpmap:96 H265/90000
+            a=fmtp:96 sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwB7rAk=;sprop-sps=QgEBAWAAAAMAsAAAAwAAAwB7oAPAgBDlja5JMmuWcA==;sprop-pps=RAHA8vA8kAA=
+            a=control:trackID=0
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val h265Sdp = runDescribeThroughProxy(playbackH265MissingVps, liveH265Complete)
+        assertTrue("H265 SDP must be enriched with sprop-vps:\n$h265Sdp", h265Sdp.contains("sprop-vps="))
+        validateWithRealMedia3Parser(h265Sdp)
+    }
+
+    @Test
+    fun enrichesEmptySpropValue_andRespectsPayloadTypeBoundary() {
+        val playbackEmptySprop = """
+            v=0
+            m=video 0 RTP/AVP 96
+            a=rtpmap:96 H264/90000
+            a=fmtp:96 packetization-mode=1;sprop-parameter-sets=
+            a=control:trackID=0
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+        val liveGood = """
+            v=0
+            m=video 0 RTP/AVP 96
+            a=rtpmap:96 H264/90000
+            a=fmtp:96 packetization-mode=1;sprop-parameter-sets=Z00AKeKQCgC3AQEBAQ==,aO48gA==
+            a=control:trackID=0
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+
+        val enriched = runDescribeThroughProxy(playbackEmptySprop, liveGood)
+        assertTrue("Empty sprop-parameter-sets must be replaced:\n$enriched", enriched.contains("sprop-parameter-sets=Z00AKeKQCgC3AQEBAQ==,aO48gA=="))
+        validateWithRealMedia3Parser(enriched)
+
+        // Payload type 9 must not falsely match a=fmtp:96
+        val playbackPt9 = """
+            v=0
+            m=video 0 RTP/AVP 9
+            a=rtpmap:9 H264/90000
+            a=fmtp:96 packetization-mode=1;sprop-parameter-sets=WRONG==,WRONG==
+            a=control:trackID=0
+        """.trimIndent().replace("\n", "\r\n") + "\r\n"
+        val pt9Sdp = runDescribeThroughProxy(playbackPt9, liveGood)
+        assertTrue("pt=9 should receive its own a=fmtp:9 line:\n$pt9Sdp", pt9Sdp.contains("a=fmtp:9 packetization-mode=1;sprop-parameter-sets=Z00AKeKQCgC3AQEBAQ==,aO48gA=="))
+    }
+
+    private fun runDescribeThroughProxy(playbackSdp: String, liveSdp: String): String {
+        val server = MockRtspServer(
+            authMode = MockAuthMode.DIGEST_QOP,
+            username = "admin",
+            password = "pw",
+            responses = mapOf(
+                "/cam/playback" to playbackSdp,
+                "/cam/realmonitor" to liveSdp
+            )
+        )
+        server.start()
+        val proxy = RtspSdpSanitizingProxy(
+            host = "127.0.0.1",
+            port = server.port,
+            username = "admin",
+            password = "pw",
+            pathAndQuery = "/cam/playback?channel=1&subtype=0",
+            fallbackFmtpPathAndQuery = "/cam/realmonitor?channel=1&subtype=0",
+            stripNonVideo = true
+        )
+        return try {
+            proxy.start()
+            val localUri = URI(proxy.localRtspUrl)
+            Socket("127.0.0.1", localUri.port).use { client ->
+                client.soTimeout = 5_000
+                sendRequest(client.getOutputStream(), "DESCRIBE", proxy.localRtspUrl, listOf("CSeq" to "1", "Accept" to "application/sdp"))
+                val resp = readMessage(client.getInputStream())!!
+                assertTrue("Expected 200 OK, got ${resp.startLine}", resp.startLine.contains(" 200 "))
+                resp.body.toString(Charsets.UTF_8)
+            }
+        } finally {
+            proxy.close()
+            server.close()
+        }
+    }
+
+    private fun validateWithRealMedia3Parser(sdp: String) {
+        val parserClass = Class.forName("androidx.media3.exoplayer.rtsp.SessionDescriptionParser")
+        val parseMethod = parserClass.getDeclaredMethod("parse", String::class.java).apply { isAccessible = true }
+        val sessionDesc = parseMethod.invoke(null, sdp)
+        assertNotNull("Media3 SessionDescriptionParser returned null", sessionDesc)
+
+        val mediaListField = sessionDesc.javaClass.getDeclaredField("mediaDescriptionList").apply { isAccessible = true }
+        val mediaList = mediaListField.get(sessionDesc) as List<*>
+        assertEquals("Expected exactly 1 sanitized video track", 1, mediaList.size)
+
+        val mediaDesc = mediaList.first()!!
+        val attrsField = mediaDesc.javaClass.getDeclaredField("attributes").apply { isAccessible = true }
+        val attrs = attrsField.get(mediaDesc) as Map<*, *>
+        assertTrue("Media3 requires a=control on video track", attrs.containsKey("control"))
+
+        val getFmtpMap = mediaDesc.javaClass.getDeclaredMethod("getFmtpParametersAsMap").apply { isAccessible = true }
+        val fmtpMap = getFmtpMap.invoke(mediaDesc) as Map<*, *>
+        assertTrue("Media3 requires non-empty fmtp map on video track", fmtpMap.isNotEmpty())
+
+        // Verify all sprop NAL units are valid Base64 before invoking Media3's track builder
+        val decoder = Base64.getDecoder()
+        (fmtpMap["sprop-parameter-sets"] as? String)?.split(",")?.forEach { nal ->
+            assertTrue("Decoded H264 sprop NAL must be non-empty", decoder.decode(nal.trim()).isNotEmpty())
+        }
+        listOf("sprop-vps", "sprop-sps", "sprop-pps").forEach { key ->
+            (fmtpMap[key] as? String)?.let { nal ->
+                assertTrue("Decoded H265 $key NAL must be non-empty", decoder.decode(nal.trim()).isNotEmpty())
+            }
+        }
+
+        val trackClass = Class.forName("androidx.media3.exoplayer.rtsp.RtspMediaTrack")
+        val mediaDescClass = Class.forName("androidx.media3.exoplayer.rtsp.MediaDescription")
+        val genPayload = trackClass.getDeclaredMethod("generatePayloadFormat", mediaDescClass).apply { isAccessible = true }
+        try {
+            val payloadFormat = genPayload.invoke(null, mediaDesc)
+            assertNotNull("Media3 RtspMediaTrack.generatePayloadFormat returned null", payloadFormat)
+        } catch (e: java.lang.reflect.InvocationTargetException) {
+            val cause = e.targetException
+            // In plain JVM tests android.util.Base64.decode is unmocked; every Media3 precondition check
+            // (fmtp, control, sprop, sprop-vps/sps/pps) runs BEFORE Base64.decode and fails with IllegalArgumentException.
+            val isJvmBase64Stub = cause is RuntimeException &&
+                cause.message?.contains("android.util.Base64 not mocked") == true
+            if (!isJvmBase64Stub) {
+                throw AssertionError("Media3 RtspMediaTrack rejected sanitized SDP: ${cause?.message}", cause)
+            }
+        }
+    }
+
     private enum class MockAuthMode { NONE, BASIC, DIGEST_NO_QOP, DIGEST_QOP }
 
     private inner class MockRtspServer(
