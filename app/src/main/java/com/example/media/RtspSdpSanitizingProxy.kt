@@ -16,6 +16,7 @@ import java.util.Base64
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Local loopback RTSP/TCP proxy that sanitizes SDP responses from Imou/Dahua cameras
@@ -36,7 +37,8 @@ class RtspSdpSanitizingProxy(
     private val pathAndQuery: String,
     private val fallbackFmtpPathAndQuery: String?,
     private val connectTimeoutMs: Int = 10_000,
-    private val stripNonVideo: Boolean = true
+    private val stripNonVideo: Boolean = true,
+    private val onTelemetry: ((stage: String, bytesFromCamera: Long) -> Unit)? = null
 ) : Closeable {
 
     companion object {
@@ -57,6 +59,20 @@ class RtspSdpSanitizingProxy(
 
     private var authState: RtspAuthState? = null
     private val nonceCounter = AtomicInteger(1)
+    private val bytesFromCamera = AtomicLong(0L)
+    @Volatile private var lastTelemetryMs = 0L
+
+    val totalBytesFromCamera: Long
+        get() = bytesFromCamera.get()
+
+    private fun reportStage(stage: String, force: Boolean = true) {
+        val cb = onTelemetry ?: return
+        val now = System.currentTimeMillis()
+        if (force || now - lastTelemetryMs >= 300L) {
+            lastTelemetryMs = now
+            runCatching { cb(stage, bytesFromCamera.get()) }
+        }
+    }
 
     fun start() {
         acceptThread = Thread({
@@ -104,6 +120,7 @@ class RtspSdpSanitizingProxy(
             client.tcpNoDelay = true
             upstream.tcpNoDelay = true
             upstream.soTimeout = maxOf(connectTimeoutMs, 15_000)
+            reportStage("Connecting to camera $host:$port...")
             upstream.connect(InetSocketAddress(host, port), connectTimeoutMs)
 
             val clientIn = client.getInputStream()
@@ -126,6 +143,12 @@ class RtspSdpSanitizingProxy(
                         k.equals("Host", ignoreCase = true)
                 }.toMutableList()
                 cleanedReqHeaders.add("Host" to "$host:$port")
+
+                when (method) {
+                    "DESCRIBE" -> reportStage("Negotiating stream (DESCRIBE)...")
+                    "SETUP" -> reportStage("Setting up TCP video track...")
+                    "PLAY" -> reportStage("Starting SD playback (PLAY)...")
+                }
 
                 var response = sendAuthenticatedRequest(
                     method = method,
@@ -156,6 +179,7 @@ class RtspSdpSanitizingProxy(
                 // Once PLAY succeeds, switch to raw bidirectional byte relay for interleaved RTP-over-TCP
                 if (method == "PLAY" && response.startLine.contains(" 200 ")) {
                     upstream.soTimeout = 0
+                    reportStage("Receiving SD video stream...")
                     relayRaw(clientIn, clientOut, upIn, upOut)
                     break
                 }
@@ -270,6 +294,7 @@ class RtspSdpSanitizingProxy(
                 val needsSpropEnrichment = isVideo && !hasCompleteVideoFmtp(encodingName, existingFmtpParams)
 
                 if ((existingFmtpIdx < 0 || needsSpropEnrichment) && isVideo) {
+                    reportStage("Fetching video codec params from live stream...")
                     val borrowedFmtp = fetchFallbackVideoFmtp(payloadType, encodingName)
                     if (borrowedFmtp != null) {
                         if (existingFmtpIdx >= 0) {
@@ -494,28 +519,43 @@ class RtspSdpSanitizingProxy(
         upOut: OutputStream
     ) {
         val upstreamToClient = Thread({
-            copyStreamQuietly(upIn, clientOut)
+            copyStreamQuietly(upIn, clientOut, countIncoming = true)
             close()
         }, "RtspProxyDown").apply {
             isDaemon = true
             start()
         }
-        copyStreamQuietly(clientIn, upOut)
+        copyStreamQuietly(clientIn, upOut, countIncoming = false)
         close()
         runCatching { upstreamToClient.join(500L) }
     }
 
-    private fun copyStreamQuietly(input: InputStream, output: OutputStream) {
+    private fun copyStreamQuietly(
+        input: InputStream,
+        output: OutputStream,
+        countIncoming: Boolean
+    ) {
         val buf = ByteArray(16 * 1024)
+        var reportedFirstBytes = false
         try {
             while (!closed.get()) {
                 val n = input.read(buf)
                 if (n < 0) break
                 output.write(buf, 0, n)
                 output.flush()
+                if (countIncoming && n > 0) {
+                    bytesFromCamera.addAndGet(n.toLong())
+                    val force = !reportedFirstBytes
+                    reportedFirstBytes = true
+                    reportStage("Receiving SD video stream...", force = force)
+                }
             }
         } catch (_: IOException) {
             // Normal on teardown/disconnect
+        } finally {
+            if (countIncoming && bytesFromCamera.get() > 0L) {
+                reportStage("Receiving SD video stream...", force = true)
+            }
         }
     }
 

@@ -325,6 +325,130 @@ class ClipCaptureEngine(
         }
     }
 
+    /**
+     * Pulls one SD playback chunk into [outputChunkFile] via the SDP-sanitizing proxy, reporting
+     * real-time RTSP stage, network bytes received, elapsed seconds, and MP4 bytes written.
+     * Supports graceful pause via [stopGracefullySignal] so the chunk remains a valid MP4.
+     */
+    suspend fun captureSdPlaybackChunkToFile(
+        settings: CameraSettings,
+        startTimeParam: String,
+        endTimeParam: String,
+        chunkDurationSec: Int,
+        outputChunkFile: File,
+        preferHd: Boolean,
+        stopGracefullySignal: java.util.concurrent.atomic.AtomicBoolean,
+        onProgress: (stage: String, elapsedSec: Int, chunkBytes: Long, networkBytes: Long) -> Unit
+    ): RecordingResult {
+        validateRtspSettings(settings)
+        val clampedSec = chunkDurationSec.coerceIn(5, 600)
+        val latestNetworkBytes = java.util.concurrent.atomic.AtomicLong(0L)
+        val latestElapsedSec = java.util.concurrent.atomic.AtomicInteger(0)
+        val latestChunkBytes = java.util.concurrent.atomic.AtomicLong(0L)
+
+        suspend fun runWithSubtype(subtype: Int, useHd: Boolean): RecordingResult {
+            val playbackPath = "/cam/playback?channel=1&subtype=$subtype&starttime=$startTimeParam&endtime=$endTimeParam"
+            val livePath = "/cam/realmonitor?channel=1&subtype=$subtype"
+            return LiveStreamMp4Recorder.recordToMp4WithSession(
+                context = context,
+                isRtsp = true,
+                forceRtpTcp = true,
+                rtspTimeoutMs = settings.rtspTimeoutSec.coerceIn(5, 30) * 1000L,
+                durationSec = clampedSec,
+                preferHd = useHd,
+                outputFile = outputChunkFile,
+                stopGracefullySignal = stopGracefullySignal,
+                onProgress = { stage, elapsedSec, bytesWritten ->
+                    latestElapsedSec.set(elapsedSec)
+                    latestChunkBytes.set(bytesWritten)
+                    onProgress(stage, elapsedSec, bytesWritten, latestNetworkBytes.get())
+                },
+                sessionFactory = { attemptHd ->
+                    val proxy = withContext(Dispatchers.IO) {
+                        RtspSdpSanitizingProxy(
+                            host = settings.cameraIp.trim(),
+                            port = settings.rtspPort,
+                            username = settings.rtspUsername.ifBlank { "admin" },
+                            password = settings.safetyCode,
+                            pathAndQuery = playbackPath,
+                            fallbackFmtpPathAndQuery = livePath,
+                            connectTimeoutMs = settings.rtspTimeoutSec.coerceIn(5, 30) * 1000,
+                            stripNonVideo = true,
+                            onTelemetry = { stage, netBytes ->
+                                latestNetworkBytes.set(netBytes)
+                                onProgress(stage, latestElapsedSec.get(), latestChunkBytes.get(), netBytes)
+                            }
+                        ).also { it.start() }
+                    }
+                    proxy.localRtspUrl to proxy
+                }
+            )
+        }
+
+        val initialSubtype = if (preferHd) 0 else 1
+        return try {
+            runWithSubtype(subtype = initialSubtype, useHd = preferHd)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (firstError: Exception) {
+            if (stopGracefullySignal.get() || initialSubtype == 1) throw firstError
+            val lower = firstError.message.orEmpty().lowercase()
+            if ("401" in lower || "unauthorized" in lower || "refused" in lower) {
+                throw firstError
+            }
+            onProgress("Main stream failed; retrying SD sub-stream...", 0, 0L, latestNetworkBytes.get())
+            if (outputChunkFile.exists()) outputChunkFile.delete()
+            runWithSubtype(subtype = 1, useHd = false)
+        }
+    }
+
+    /**
+     * Merges finalized SD chunk files (1 or more) losslessly, saves to DCIM MediaStore, logs
+     * history, and optionally uploads to Google Photos.
+     */
+    suspend fun finalizeSdDownloadChunks(
+        settings: CameraSettings,
+        chunkFiles: List<File>,
+        outputFilename: String,
+        totalDurationSec: Int,
+        startLabel: String,
+        endLabel: String,
+        dcimSubfolder: String
+    ): CaptureOutcome {
+        val mergedTemp = File(context.cacheDir, "merged_$outputFilename")
+        if (mergedTemp.exists()) mergedTemp.delete()
+        return try {
+            withContext(Dispatchers.IO) {
+                Mp4ChunkMerger.mergeChunks(chunkFiles, mergedTemp)
+            }
+            val saved = mediaStoreClipSaver.saveMp4ToDcim(mergedTemp, outputFilename, dcimSubfolder)
+            val clipId = clipHistoryRepository.recordClip(
+                ClipHistoryEntity(
+                    filename = outputFilename,
+                    mediaStoreUri = saved.uriString,
+                    sourceMode = "RTSP SD Playback",
+                    aiTierUsed = "None",
+                    sizeBytes = saved.sizeBytes,
+                    durationSec = totalDurationSec,
+                    summary = "SD card playback $startLabel to $endLabel (${chunkFiles.size} part${if (chunkFiles.size == 1) "" else "s"})",
+                    suspicious = false
+                )
+            )
+            maybeAutoUploadToPhotos(
+                CaptureOutcome(
+                    clipId = clipId,
+                    filename = outputFilename,
+                    mediaStoreUri = saved.uriString,
+                    sourceMode = "RTSP SD Playback",
+                    sizeBytes = saved.sizeBytes,
+                    durationSec = totalDurationSec
+                )
+            )
+        } finally {
+            if (mergedTemp.exists()) mergedTemp.delete()
+        }
+    }
+
     private suspend fun recordViaSanitizingProxy(
         settings: CameraSettings,
         pathAndQuery: String,
@@ -333,34 +457,31 @@ class ClipCaptureEngine(
         outputFile: File,
         preferHd: Boolean
     ) {
-        val proxy = withContext(Dispatchers.IO) {
-            RtspSdpSanitizingProxy(
-                host = settings.cameraIp.trim(),
-                port = settings.rtspPort,
-                username = settings.rtspUsername.ifBlank { "admin" },
-                password = settings.safetyCode,
-                pathAndQuery = pathAndQuery,
-                fallbackFmtpPathAndQuery = fallbackFmtpPathAndQuery,
-                connectTimeoutMs = settings.rtspTimeoutSec.coerceIn(5, 30) * 1000,
-                stripNonVideo = true
-            ).also { it.start() }
-        }
-        try {
-            exportStreamToMp4(
-                streamUrl = proxy.localRtspUrl,
-                isRtsp = true,
-                // Always force RTP over TCP through the loopback proxy socket
-                forceRtpTcp = true,
-                rtspTimeoutMs = settings.rtspTimeoutSec * 1000L,
-                durationSec = durationSec,
-                outputFile = outputFile,
-                preferHd = preferHd
-            )
-        } finally {
-            withContext(Dispatchers.IO) {
-                runCatching { proxy.close() }
+        LiveStreamMp4Recorder.recordToMp4WithSession(
+            context = context,
+            isRtsp = true,
+            // Always force RTP over TCP through the loopback proxy socket
+            forceRtpTcp = true,
+            rtspTimeoutMs = settings.rtspTimeoutSec.coerceIn(5, 30) * 1000L,
+            durationSec = durationSec,
+            preferHd = preferHd,
+            outputFile = outputFile,
+            sessionFactory = {
+                val proxy = withContext(Dispatchers.IO) {
+                    RtspSdpSanitizingProxy(
+                        host = settings.cameraIp.trim(),
+                        port = settings.rtspPort,
+                        username = settings.rtspUsername.ifBlank { "admin" },
+                        password = settings.safetyCode,
+                        pathAndQuery = pathAndQuery,
+                        fallbackFmtpPathAndQuery = fallbackFmtpPathAndQuery,
+                        connectTimeoutMs = settings.rtspTimeoutSec.coerceIn(5, 30) * 1000,
+                        stripNonVideo = true
+                    ).also { it.start() }
+                }
+                proxy.localRtspUrl to proxy
             }
-        }
+        )
     }
 
     private suspend fun captureFromCloudHls(

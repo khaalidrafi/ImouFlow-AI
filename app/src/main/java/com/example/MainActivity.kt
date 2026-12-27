@@ -42,15 +42,20 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -148,13 +153,25 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
     val clipHistory by viewModel.clipHistory.collectAsStateWithLifecycle()
     val captureFeedback by viewModel.captureFeedback.collectAsStateWithLifecycle()
     val sdQueryState by viewModel.sdQueryState.collectAsStateWithLifecycle()
-    val sdDownloadFeedback by viewModel.sdDownloadFeedback.collectAsStateWithLifecycle()
+    val sdDownloadUiState by viewModel.sdDownloadUiState.collectAsStateWithLifecycle()
     val sdAutoPullConfig by viewModel.sdAutoPullConfig.collectAsStateWithLifecycle()
     val sdAutoPullFeedback by viewModel.sdAutoPullFeedback.collectAsStateWithLifecycle()
     val settingsTestFeedback by viewModel.settingsTestFeedback.collectAsStateWithLifecycle()
     val rtspTestFeedback by viewModel.rtspTestFeedback.collectAsStateWithLifecycle()
     val photosFeedback by viewModel.photosFeedback.collectAsStateWithLifecycle()
     val livePreviewState by viewModel.livePreviewState.collectAsStateWithLifecycle()
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val activity = LocalContext.current as? Activity
+    DisposableEffect(lifecycleOwner, activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && activity?.isChangingConfigurations != true) {
+                viewModel.pauseSdDownloadForBackground()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val pendingPhotosConsentSender by viewModel.pendingPhotosConsentSender.collectAsStateWithLifecycle()
     val pendingLocalDeleteSender by viewModel.pendingLocalDeleteSender.collectAsStateWithLifecycle()
@@ -318,10 +335,14 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
                         composable<AppRoute.SdCard> {
                             SdCardScreen(
                                 sdQueryState = sdQueryState,
-                                sdDownloadFeedback = sdDownloadFeedback,
+                                sdDownloadUiState = sdDownloadUiState,
                                 sdAutoPullConfig = sdAutoPullConfig,
                                 sdAutoPullFeedback = sdAutoPullFeedback,
                                 onDownloadSegment = viewModel::downloadSdSegment,
+                                onPauseDownload = { viewModel.pauseSdDownload() },
+                                onResumeDownload = viewModel::resumeSdDownload,
+                                onDiscardDownload = viewModel::discardSdDownload,
+                                onDismissCompletedDownload = viewModel::dismissCompletedSdDownload,
                                 onQueryCloudRecords = viewModel::queryCloudSdRecords,
                                 onUpdateSdAutoPullConfig = viewModel::updateSdAutoPullConfig,
                                 onRunSdAutoPullNow = viewModel::triggerSdAutoPullNow

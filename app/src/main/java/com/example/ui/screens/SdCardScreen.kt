@@ -51,15 +51,21 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.model.SdAutoPullConfig
+import com.example.model.SdDownloadPlanner
+import com.example.model.SdDownloadStatus
+import com.example.model.SdDownloadUiState
 import com.example.model.SdRecordSegment
 import com.example.ui.ActionFeedbackState
 import com.example.ui.SdQueryState
 import com.example.ui.components.FeedbackBanner
 import com.example.ui.components.SdAutoPullCard
+import com.example.ui.components.SdDownloadProgressCard
 import com.example.ui.components.StatusPillBadge
+import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -68,20 +74,27 @@ import java.util.Locale
 @Composable
 fun SdCardScreen(
     sdQueryState: SdQueryState,
-    sdDownloadFeedback: ActionFeedbackState,
+    sdDownloadUiState: SdDownloadUiState,
     sdAutoPullConfig: SdAutoPullConfig,
     sdAutoPullFeedback: ActionFeedbackState,
     onDownloadSegment: (LocalDate, Int, Int, Int, Int) -> Unit,
+    onPauseDownload: () -> Unit,
+    onResumeDownload: () -> Unit,
+    onDiscardDownload: () -> Unit,
+    onDismissCompletedDownload: () -> Unit,
     onQueryCloudRecords: (LocalDate, Int, Int, Int, Int) -> Unit,
     onUpdateSdAutoPullConfig: ((SdAutoPullConfig) -> SdAutoPullConfig) -> Unit,
     onRunSdAutoPullNow: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var selectedDate by remember { mutableStateOf(LocalDate.now()) }
-    var startHour by remember { mutableIntStateOf(8) }
-    var startMinute by remember { mutableIntStateOf(0) }
-    var endHour by remember { mutableIntStateOf(8) }
-    var endMinute by remember { mutableIntStateOf(2) }
+    val defaultStart = remember { LocalDateTime.now().minusMinutes(4) }
+    val defaultEnd = remember { defaultStart.plusMinutes(2) }
+    var selectedDate by remember { mutableStateOf(defaultStart.toLocalDate()) }
+    var startHour by remember { mutableIntStateOf(defaultStart.hour) }
+    var startMinute by remember { mutableIntStateOf(defaultStart.minute) }
+    var endHour by remember { mutableIntStateOf(defaultEnd.hour) }
+    var endMinute by remember { mutableIntStateOf(defaultEnd.minute) }
+    val isDownloading = sdDownloadUiState.job?.status == SdDownloadStatus.DOWNLOADING
 
     var showDatePicker by remember { mutableStateOf(false) }
     var showStartTimePicker by remember { mutableStateOf(false) }
@@ -163,6 +176,12 @@ fun SdCardScreen(
         endHour,
         endMinute
     )
+    val selectedRangeSec = remember(selectedDate, startHour, startMinute, endHour, endMinute) {
+        val s = LocalDateTime.of(selectedDate, LocalTime.of(startHour, startMinute, 0))
+        var e = LocalDateTime.of(selectedDate, LocalTime.of(endHour, endMinute, 0))
+        if (!e.isAfter(s)) e = e.plusDays(1)
+        Duration.between(s, e).seconds.toInt().coerceAtLeast(5)
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -267,6 +286,13 @@ fun SdCardScreen(
                         )
                     }
 
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = "Selected duration: ${SdDownloadPlanner.formatDuration(selectedRangeSec)} (RTSP playback pulls at ~1× real time; pauses cleanly if you leave the app).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
                     Spacer(modifier = Modifier.height(14.dp))
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -274,7 +300,7 @@ fun SdCardScreen(
                     ) {
                         Button(
                             onClick = { onDownloadSegment(selectedDate, startHour, startMinute, endHour, endMinute) },
-                            enabled = sdDownloadFeedback !is ActionFeedbackState.Working,
+                            enabled = !isDownloading,
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
@@ -282,7 +308,7 @@ fun SdCardScreen(
                         ) {
                             Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Pull via RTSP")
+                            Text(if (isDownloading) "Pulling..." else "Pull via RTSP")
                         }
 
                         OutlinedButton(
@@ -302,8 +328,16 @@ fun SdCardScreen(
             }
         }
 
-        item {
-            FeedbackBanner(state = sdDownloadFeedback)
+        if (sdDownloadUiState.job != null && sdDownloadUiState.job.status != SdDownloadStatus.IDLE) {
+            item {
+                SdDownloadProgressCard(
+                    state = sdDownloadUiState,
+                    onPause = onPauseDownload,
+                    onResume = onResumeDownload,
+                    onDiscard = onDiscardDownload,
+                    onDismissCompleted = onDismissCompletedDownload
+                )
+            }
         }
 
         // Info note on encrypted Cloud SD segments

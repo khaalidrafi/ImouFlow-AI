@@ -3,12 +3,14 @@ package com.example
 import android.content.Context
 import com.example.data.local.ClipDatabase
 import com.example.data.local.ClipHistoryRepository
+import com.example.data.local.SdDownloadStore
 import com.example.data.local.SettingsRepository
 import com.example.imou.ImouOpenApiClient
 import com.example.media.ClipCaptureEngine
 import com.example.media.MediaStoreClipSaver
 import com.example.photos.GooglePhotosClient
 import com.example.work.CaptureScheduler
+import java.io.File
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -55,5 +57,9 @@ class AppContainer(context: Context) {
 
     val captureScheduler: CaptureScheduler by lazy {
         CaptureScheduler(appContext)
+    }
+
+    val sdDownloadStore: SdDownloadStore by lazy {
+        SdDownloadStore(File(appContext.filesDir, "sd_downloads"))
     }
 }

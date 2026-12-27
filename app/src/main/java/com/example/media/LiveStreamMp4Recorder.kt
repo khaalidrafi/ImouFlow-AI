@@ -22,10 +22,12 @@ import androidx.media3.exoplayer.hls.HlsMediaSource
 import androidx.media3.exoplayer.rtsp.RtspMediaSource
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import java.io.Closeable
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -34,17 +36,25 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+
+data class RecordingResult(
+    val elapsedSec: Int,
+    val sizeBytes: Long,
+    val framesWritten: Int,
+    val wasPausedEarly: Boolean
+)
 
 /**
  * Records live or playback RTSP/HLS streams to a standard H.264 MP4 using ExoPlayer +
  * MediaCodec surface encoding + MediaMuxer.
  *
- * Unlike Media3 Transformer, this handles infinite/unseekable RTSP live feeds, stops cleanly
- * after [durationSec] seconds with a finalized moov atom, and disables camera audio tracks
- * (e.g., G.711 PCMA/PCMU) that commonly cause AssetLoader / muxing failures on IPC cameras.
+ * Supports live progress reporting (elapsed seconds, bytes written, stage), graceful pause
+ * finalization (flushes EOS + moov atom so partial MP4 chunks remain playable for resume),
+ * and fresh stream/proxy creation on HD -> SD codec fallback.
  */
 object LiveStreamMp4Recorder {
     private const val TAG = "LiveStreamMp4Recorder"
@@ -60,44 +70,91 @@ object LiveStreamMp4Recorder {
         rtspTimeoutMs: Long,
         durationSec: Int,
         preferHd: Boolean,
-        outputFile: File
-    ) {
+        outputFile: File,
+        stopGracefullySignal: AtomicBoolean? = null,
+        onProgress: ((stage: String, elapsedSec: Int, bytesWritten: Long) -> Unit)? = null
+    ): RecordingResult = recordToMp4WithSession(
+        context = context,
+        isRtsp = isRtsp,
+        forceRtpTcp = forceRtpTcp,
+        rtspTimeoutMs = rtspTimeoutMs,
+        durationSec = durationSec,
+        preferHd = preferHd,
+        outputFile = outputFile,
+        stopGracefullySignal = stopGracefullySignal,
+        onProgress = onProgress,
+        sessionFactory = { streamUrl to null }
+    )
+
+    @OptIn(UnstableApi::class)
+    suspend fun recordToMp4WithSession(
+        context: Context,
+        isRtsp: Boolean,
+        forceRtpTcp: Boolean,
+        rtspTimeoutMs: Long,
+        durationSec: Int,
+        preferHd: Boolean,
+        outputFile: File,
+        stopGracefullySignal: AtomicBoolean? = null,
+        onProgress: ((stage: String, elapsedSec: Int, bytesWritten: Long) -> Unit)? = null,
+        sessionFactory: suspend (useHd: Boolean) -> Pair<String, Closeable?>
+    ): RecordingResult {
         if (outputFile.exists()) outputFile.delete()
         val width = if (preferHd) 1280 else 640
         val height = if (preferHd) 720 else 360
         val bitrate = if (preferHd) 2_000_000 else 800_000
 
-        try {
-            recordInternal(
-                context = context,
-                streamUrl = streamUrl,
-                isRtsp = isRtsp,
-                forceRtpTcp = forceRtpTcp,
-                rtspTimeoutMs = rtspTimeoutMs,
-                durationSec = durationSec,
-                targetWidth = width,
-                targetHeight = height,
-                bitrate = bitrate,
-                outputFile = outputFile
-            )
+        return try {
+            val (streamUrl, resource) = sessionFactory(preferHd)
+            try {
+                recordInternal(
+                    context = context,
+                    streamUrl = streamUrl,
+                    isRtsp = isRtsp,
+                    forceRtpTcp = forceRtpTcp,
+                    rtspTimeoutMs = rtspTimeoutMs,
+                    durationSec = durationSec,
+                    targetWidth = width,
+                    targetHeight = height,
+                    bitrate = bitrate,
+                    outputFile = outputFile,
+                    stopGracefullySignal = stopGracefullySignal,
+                    onProgress = onProgress
+                )
+            } finally {
+                if (resource != null) {
+                    withContext(Dispatchers.IO) { runCatching { resource.close() } }
+                }
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: MediaCodec.CodecException) {
-            if (!preferHd) throw e
-            Log.w(TAG, "HD encoder (${width}x$height) failed; retrying 640x360", e)
+            if (!preferHd || stopGracefullySignal?.get() == true) throw e
+            Log.w(TAG, "HD encoder (${width}x$height) failed; retrying 640x360 with fresh session", e)
+            onProgress?.invoke("Retrying in SD (640×360)...", 0, 0L)
             if (outputFile.exists()) outputFile.delete()
-            recordInternal(
-                context = context,
-                streamUrl = streamUrl,
-                isRtsp = isRtsp,
-                forceRtpTcp = forceRtpTcp,
-                rtspTimeoutMs = rtspTimeoutMs,
-                durationSec = durationSec,
-                targetWidth = 640,
-                targetHeight = 360,
-                bitrate = 800_000,
-                outputFile = outputFile
-            )
+            // Always create a brand-new session/proxy so single-accept loopback sockets never hang
+            val (retryUrl, retryResource) = sessionFactory(false)
+            try {
+                recordInternal(
+                    context = context,
+                    streamUrl = retryUrl,
+                    isRtsp = isRtsp,
+                    forceRtpTcp = forceRtpTcp,
+                    rtspTimeoutMs = rtspTimeoutMs,
+                    durationSec = durationSec,
+                    targetWidth = 640,
+                    targetHeight = 360,
+                    bitrate = 800_000,
+                    outputFile = outputFile,
+                    stopGracefullySignal = stopGracefullySignal,
+                    onProgress = onProgress
+                )
+            } finally {
+                if (retryResource != null) {
+                    withContext(Dispatchers.IO) { runCatching { retryResource.close() } }
+                }
+            }
         }
     }
 
@@ -112,10 +169,16 @@ object LiveStreamMp4Recorder {
         targetWidth: Int,
         targetHeight: Int,
         bitrate: Int,
-        outputFile: File
-    ) {
-        val connectTimeoutMs = rtspTimeoutMs.coerceIn(5_000L, 30_000L) + 4_000L
+        outputFile: File,
+        stopGracefullySignal: AtomicBoolean?,
+        onProgress: ((stage: String, elapsedSec: Int, bytesWritten: Long) -> Unit)?
+    ): RecordingResult {
+        val connectTimeoutMs = rtspTimeoutMs.coerceIn(5_000L, 30_000L) + 6_000L
         val recordDurationMs = durationSec.coerceIn(5, 600) * 1000L
+
+        if (stopGracefullySignal?.get() == true) {
+            return RecordingResult(elapsedSec = 0, sizeBytes = 0L, framesWritten = 0, wasPausedEarly = true)
+        }
 
         val encoder = createAvcEncoder(targetWidth, targetHeight, bitrate)
         val inputSurface: Surface = encoder.createInputSurface()
@@ -124,8 +187,12 @@ object LiveStreamMp4Recorder {
         val stopDrain = AtomicBoolean(false)
         val muxerStarted = AtomicBoolean(false)
         val framesWritten = AtomicInteger(0)
+        val encodedBytes = AtomicLong(0L)
+        val lastEncodedDurationUs = AtomicLong(0L)
         val drainError = AtomicReference<Throwable?>(null)
         val completed = AtomicBoolean(false)
+        val stoppedByPause = AtomicBoolean(false)
+        val startedAtMs = AtomicLong(0L)
 
         val drainThread = Thread({
             drainEncoderLoop(
@@ -134,20 +201,24 @@ object LiveStreamMp4Recorder {
                 stopSignal = stopDrain,
                 muxerStarted = muxerStarted,
                 framesWritten = framesWritten,
+                encodedBytes = encodedBytes,
+                lastEncodedDurationUs = lastEncodedDurationUs,
                 errorRef = drainError
             )
         }, "ImouMp4Drain").apply { start() }
 
         var player: ExoPlayer? = null
-        var timerJob: Job? = null
+        var progressJob: Job? = null
         var connectWatchdogJob: Job? = null
+        var readyFallbackJob: Job? = null
         val mainScope = CoroutineScope(Dispatchers.Main.immediate)
 
         try {
             encoder.start()
             withContext(Dispatchers.Main.immediate) {
                 suspendCancellableCoroutine<Unit> { cont ->
-                    fun finishSuccess() {
+                    fun finishSuccess(paused: Boolean = false) {
+                        if (paused) stoppedByPause.set(true)
                         if (completed.compareAndSet(false, true) && cont.isActive) {
                             cont.resume(Unit)
                         }
@@ -193,27 +264,52 @@ object LiveStreamMp4Recorder {
                     fun beginRecordCountdown(reason: String) {
                         if (!startedRecording.compareAndSet(false, true)) return
                         connectWatchdogJob?.cancel()
+                        readyFallbackJob?.cancel()
+                        startedAtMs.set(SystemClock.elapsedRealtime())
                         Log.i(TAG, "Recording started ($reason) for ${durationSec}s -> ${outputFile.name}")
-                        timerJob = mainScope.launch {
-                            delay(recordDurationMs)
-                            finishSuccess()
+                        onProgress?.invoke("Downloading video...", 0, 0L)
+                        progressJob = mainScope.launch {
+                            while (isActive && !completed.get()) {
+                                if (stopGracefullySignal?.get() == true) {
+                                    onProgress?.invoke("Saving partial clip...", computeElapsedSec(startedAtMs.get(), lastEncodedDurationUs.get(), durationSec), maxOf(outputFile.length(), encodedBytes.get()))
+                                    finishSuccess(paused = true)
+                                    break
+                                }
+                                val wallElapsedMs = SystemClock.elapsedRealtime() - startedAtMs.get()
+                                val elapsedSec = computeElapsedSec(startedAtMs.get(), lastEncodedDurationUs.get(), durationSec)
+                                val currentBytes = maxOf(outputFile.length(), encodedBytes.get())
+                                onProgress?.invoke("Downloading video...", elapsedSec, currentBytes)
+                                if (wallElapsedMs >= recordDurationMs) {
+                                    finishSuccess(paused = false)
+                                    break
+                                }
+                                delay(350L)
+                            }
                         }
                     }
 
                     connectWatchdogJob = mainScope.launch {
-                        delay(connectTimeoutMs)
-                        if (!startedRecording.get()) {
-                            val transport = if (isRtsp) {
-                                if (forceRtpTcp) "RTSP TCP" else "RTSP UDP"
-                            } else {
-                                "Cloud HLS"
+                        val deadline = SystemClock.elapsedRealtime() + connectTimeoutMs
+                        while (isActive && !startedRecording.get() && !completed.get()) {
+                            if (stopGracefullySignal?.get() == true) {
+                                finishSuccess(paused = true)
+                                return@launch
                             }
-                            finishError(
-                                IOException(
-                                    "$transport timed out after ${connectTimeoutMs / 1000}s waiting for video frames. " +
-                                        "Check camera IP, Safety Code, and LAN connectivity."
+                            if (SystemClock.elapsedRealtime() >= deadline) {
+                                val transport = if (isRtsp) {
+                                    if (forceRtpTcp) "RTSP TCP" else "RTSP UDP"
+                                } else {
+                                    "Cloud HLS"
+                                }
+                                finishError(
+                                    IOException(
+                                        "$transport timed out after ${connectTimeoutMs / 1000}s waiting for video frames. " +
+                                            "Check that recordings exist in this time range and camera is on the same LAN."
+                                    )
                                 )
-                            )
+                                return@launch
+                            }
+                            delay(250L)
                         }
                     }
 
@@ -230,18 +326,24 @@ object LiveStreamMp4Recorder {
 
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             when (playbackState) {
+                                Player.STATE_BUFFERING -> {
+                                    if (!startedRecording.get()) {
+                                        onProgress?.invoke("Buffering SD stream...", 0, 0L)
+                                    }
+                                }
                                 Player.STATE_READY -> {
-                                    // Give decoder a brief moment to emit first frame, or start countdown immediately
-                                    mainScope.launch {
-                                        delay(800L)
-                                        if (!completed.get()) {
-                                            beginRecordCountdown("state_ready")
+                                    if (readyFallbackJob == null && !startedRecording.get()) {
+                                        readyFallbackJob = mainScope.launch {
+                                            delay(800L)
+                                            if (!completed.get()) {
+                                                beginRecordCountdown("state_ready")
+                                            }
                                         }
                                     }
                                 }
                                 Player.STATE_ENDED -> {
                                     if (startedRecording.get()) {
-                                        finishSuccess()
+                                        finishSuccess(paused = false)
                                     } else {
                                         finishError(
                                             IOException(
@@ -260,8 +362,9 @@ object LiveStreamMp4Recorder {
                     })
 
                     cont.invokeOnCancellation {
-                        timerJob?.cancel()
+                        progressJob?.cancel()
                         connectWatchdogJob.cancel()
+                        readyFallbackJob?.cancel()
                     }
 
                     exo.setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
@@ -270,8 +373,9 @@ object LiveStreamMp4Recorder {
                 }
             }
         } finally {
-            timerJob?.cancel()
+            progressJob?.cancel()
             connectWatchdogJob?.cancel()
+            readyFallbackJob?.cancel()
 
             // Stop player first so it stops submitting new frames into the encoder surface
             withContext(Dispatchers.Main.immediate) {
@@ -283,7 +387,7 @@ object LiveStreamMp4Recorder {
                 player = null
             }
 
-            // Signal end of stream and allow encoder drain thread to finalize MP4
+            // Signal end of stream and allow encoder drain thread to finalize MP4 moov atom
             withContext(Dispatchers.IO) {
                 runCatching { encoder.signalEndOfInputStream() }
                 val waitDeadline = SystemClock.elapsedRealtime() + 4_000L
@@ -305,6 +409,17 @@ object LiveStreamMp4Recorder {
             }
         }
 
+        // If user paused gracefully before any frame arrived, preserve zero-progress cleanly
+        if (stoppedByPause.get() && framesWritten.get() <= 0) {
+            if (outputFile.exists()) outputFile.delete()
+            return RecordingResult(
+                elapsedSec = 0,
+                sizeBytes = 0L,
+                framesWritten = 0,
+                wasPausedEarly = true
+            )
+        }
+
         drainError.get()?.let { err ->
             if (outputFile.exists()) outputFile.delete()
             throw IOException("MP4 encoding failed: ${err.localizedMessage ?: err.javaClass.simpleName}", err)
@@ -316,6 +431,28 @@ object LiveStreamMp4Recorder {
                 "Connected to stream, but 0 video frames were encoded. Confirm camera streams H.264/H.265 and try SD sub-stream (subtype=1)."
             )
         }
+
+        val finalElapsedSec = if (stoppedByPause.get()) {
+            computeElapsedSec(startedAtMs.get(), lastEncodedDurationUs.get(), durationSec)
+        } else {
+            maxOf(
+                computeElapsedSec(startedAtMs.get(), lastEncodedDurationUs.get(), durationSec),
+                durationSec
+            ).coerceAtMost(durationSec)
+        }
+
+        return RecordingResult(
+            elapsedSec = finalElapsedSec,
+            sizeBytes = outputFile.length(),
+            framesWritten = framesWritten.get(),
+            wasPausedEarly = stoppedByPause.get()
+        )
+    }
+
+    private fun computeElapsedSec(startedAtMs: Long, encodedDurationUs: Long, capSec: Int): Int {
+        val byEncoded = (encodedDurationUs / 1_000_000L).toInt()
+        val byWall = if (startedAtMs > 0L) ((SystemClock.elapsedRealtime() - startedAtMs) / 1000L).toInt() else 0
+        return maxOf(byEncoded, byWall).coerceIn(0, capSec)
     }
 
     private fun createAvcEncoder(width: Int, height: Int, bitrate: Int): MediaCodec {
@@ -338,6 +475,8 @@ object LiveStreamMp4Recorder {
         stopSignal: AtomicBoolean,
         muxerStarted: AtomicBoolean,
         framesWritten: AtomicInteger,
+        encodedBytes: AtomicLong,
+        lastEncodedDurationUs: AtomicLong,
         errorRef: AtomicReference<Throwable?>
     ) {
         val bufferInfo = MediaCodec.BufferInfo()
@@ -381,6 +520,8 @@ object LiveStreamMp4Recorder {
                                 encodedData.limit(bufferInfo.offset + bufferInfo.size)
                                 muxer.writeSampleData(videoTrackIndex, encodedData, bufferInfo)
                                 framesWritten.incrementAndGet()
+                                encodedBytes.addAndGet(bufferInfo.size.toLong())
+                                lastEncodedDurationUs.set(normalizedPts)
                             }
                         }
                         encoder.releaseOutputBuffer(outputIndex, false)
@@ -415,6 +556,10 @@ object LiveStreamMp4Recorder {
                 " (Camera closed RTSP session; try again or toggle RTP over TCP.)"
             "404" in lower || "not found" in lower ->
                 " (Stream path not found — for SD playback, confirm recordings exist in this time range.)"
+            "missing sprop" in lower ->
+                " (Camera did not advertise H.264/H.265 SPS/PPS parameters in SDP; try switching stream subtype.)"
+            "missing attribute control" in lower ->
+                " (Camera SDP omitted track control URI.)"
             "fmtp" in lower ->
                 " (Camera SDP omitted fmtp parameters; retrying through local SDP proxy.)"
             "timeout" in lower || "timed out" in lower ->
