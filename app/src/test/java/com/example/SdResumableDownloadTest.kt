@@ -257,11 +257,18 @@ class SdResumableDownloadTest {
                 proxy.close()
             }
 
+            // Wait briefly for the daemon relay thread's finally-block telemetry flush on slower CI runners
+            val deadline = System.currentTimeMillis() + 2_000L
+            while (maxBytesSeen.get() < 32 * 1024L && System.currentTimeMillis() < deadline) {
+                Thread.sleep(20L)
+            }
+
             assertTrue("Expected DESCRIBE stage, saw: $stages", stages.any { it.contains("DESCRIBE") })
             assertTrue("Expected fmtp fetch stage, saw: $stages", stages.any { it.contains("codec params") })
             assertTrue("Expected SETUP stage, saw: $stages", stages.any { it.contains("TCP video track") })
             assertTrue("Expected PLAY stage, saw: $stages", stages.any { it.contains("PLAY") })
             assertTrue("Expected live streaming stage, saw: $stages", stages.any { it.contains("Receiving SD video stream") })
+            assertTrue("Expected proxy byte counter >= 32 KB, saw: ${proxy.totalBytesFromCamera}", proxy.totalBytesFromCamera >= 32 * 1024L)
             assertTrue("Expected >= 32 KB received telemetry, saw: ${maxBytesSeen.get()}", maxBytesSeen.get() >= 32 * 1024L)
         } finally {
             proxy.close()
@@ -365,7 +372,7 @@ class SdResumableDownloadTest {
                                 out.write(frame)
                             }
                             out.flush()
-                            Thread.sleep(200)
+                            runCatching { Thread.sleep(200) }
                         }
                         else -> {
                             out.write("RTSP/1.0 200 OK\r\nCSeq: $cseq\r\n\r\n".toByteArray(Charsets.ISO_8859_1))

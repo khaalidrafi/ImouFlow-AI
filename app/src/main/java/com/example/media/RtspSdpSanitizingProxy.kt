@@ -61,6 +61,7 @@ class RtspSdpSanitizingProxy(
     private val nonceCounter = AtomicInteger(1)
     private val bytesFromCamera = AtomicLong(0L)
     @Volatile private var lastTelemetryMs = 0L
+    @Volatile private var lastTelemetryBytes = 0L
 
     val totalBytesFromCamera: Long
         get() = bytesFromCamera.get()
@@ -68,9 +69,11 @@ class RtspSdpSanitizingProxy(
     private fun reportStage(stage: String, force: Boolean = true) {
         val cb = onTelemetry ?: return
         val now = System.currentTimeMillis()
-        if (force || now - lastTelemetryMs >= 300L) {
+        val currentBytes = bytesFromCamera.get()
+        if (force || now - lastTelemetryMs >= 300L || currentBytes - lastTelemetryBytes >= 16 * 1024L) {
             lastTelemetryMs = now
-            runCatching { cb(stage, bytesFromCamera.get()) }
+            lastTelemetryBytes = currentBytes
+            runCatching { cb(stage, currentBytes) }
         }
     }
 
