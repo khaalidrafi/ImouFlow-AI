@@ -25,9 +25,11 @@ data class SdResumableDownload(
     val completedDurationSec: Int = 0,
     val completedBytes: Long = 0L,
     val completedChunkPaths: List<String> = emptyList(),
+    val chunkDurationsSec: List<Int> = emptyList(),
     val dcimSubfolder: String = "ImouClips",
     val sdFilePrefix: String = "SD",
     val preferHd: Boolean = true,
+    val isAutoPull: Boolean = false,
     val status: SdDownloadStatus = SdDownloadStatus.PAUSED,
     val stageMessage: String = "Ready to download",
     val errorMessage: String = "",
@@ -53,6 +55,7 @@ data class SdDownloadUiState(
     val stageMessage: String = "",
     val progressPercent: Int = 0,
     val isIndeterminate: Boolean = false,
+    val isPausing: Boolean = false,
     val savedFilename: String = "",
     val photosUploaded: Boolean = false
 )
@@ -61,9 +64,24 @@ object SdDownloadPlanner {
     private const val HD_EST_BYTES_PER_SEC = 250_000L // ~2 Mbps
     private const val SD_EST_BYTES_PER_SEC = 100_000L // ~800 kbps
     const val MIN_REMAINING_SEC_TO_PULL = 2
-    const val DEFAULT_MAX_CHUNK_SEC = 300 // 5 min chunks limit memory & survive kills cleanly
+    const val DEFAULT_MAX_CHUNK_SEC = 60 // 1 min chunks checkpoint progress frequently & survive kills
 
     private val RTSP_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy_MM_dd_HH_mm_ss", Locale.US)
+
+    fun buildJobId(startTimeParam: String, endTimeParam: String): String =
+        "sd_${startTimeParam}__${endTimeParam}"
+
+    fun buildJobId(
+        startEpochMs: Long,
+        endEpochMs: Long,
+        zoneId: ZoneId = ZoneId.systemDefault()
+    ): String {
+        val safeEndMs = if (endEpochMs > startEpochMs) endEpochMs else startEpochMs + 120_000L
+        return buildJobId(
+            formatRtspTimeParam(startEpochMs, zoneId),
+            formatRtspTimeParam(safeEndMs, zoneId)
+        )
+    }
 
     fun createJob(
         startEpochMs: Long,
@@ -71,6 +89,7 @@ object SdDownloadPlanner {
         dcimSubfolder: String,
         sdFilePrefix: String,
         preferHd: Boolean = true,
+        isAutoPull: Boolean = false,
         nowEpochMs: Long = System.currentTimeMillis(),
         zoneId: ZoneId = ZoneId.systemDefault()
     ): SdResumableDownload {
@@ -80,16 +99,18 @@ object SdDownloadPlanner {
         val endStamp = formatRtspTimeParam(safeEndMs, zoneId)
         val estBytes = estimateTotalBytes(totalSec, 0L, 0, preferHd)
         return SdResumableDownload(
-            jobId = "sd_${startStamp}__${endStamp}",
+            jobId = buildJobId(startStamp, endStamp),
             startEpochMs = startEpochMs,
             endEpochMs = safeEndMs,
             totalDurationSec = totalSec,
             completedDurationSec = 0,
             completedBytes = 0L,
             completedChunkPaths = emptyList(),
+            chunkDurationsSec = emptyList(),
             dcimSubfolder = dcimSubfolder.ifBlank { "ImouClips" },
             sdFilePrefix = sdFilePrefix.ifBlank { "SD" },
             preferHd = preferHd,
+            isAutoPull = isAutoPull,
             status = SdDownloadStatus.DOWNLOADING,
             stageMessage = "Connecting to camera RTSP...",
             estimatedTotalBytes = estBytes,

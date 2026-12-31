@@ -338,13 +338,22 @@ class ClipCaptureEngine(
         outputChunkFile: File,
         preferHd: Boolean,
         stopGracefullySignal: java.util.concurrent.atomic.AtomicBoolean,
-        onProgress: (stage: String, elapsedSec: Int, chunkBytes: Long, networkBytes: Long) -> Unit
+        onProgress: (stage: String, elapsedSec: Int, chunkBytes: Long, networkBytes: Long) -> Unit,
+        onPartialChunkSaved: ((RecordingResult) -> Unit)? = null,
+        onSubtypeFallback: ((newPreferHd: Boolean) -> Unit)? = null
     ): RecordingResult {
         validateRtspSettings(settings)
         val clampedSec = chunkDurationSec.coerceIn(5, 600)
         val latestNetworkBytes = java.util.concurrent.atomic.AtomicLong(0L)
         val latestElapsedSec = java.util.concurrent.atomic.AtomicInteger(0)
         val latestChunkBytes = java.util.concurrent.atomic.AtomicLong(0L)
+        val partialSaved = java.util.concurrent.atomic.AtomicBoolean(false)
+        val wrappedPartial: ((RecordingResult) -> Unit)? = onPartialChunkSaved?.let { cb ->
+            { res ->
+                partialSaved.set(true)
+                cb(res)
+            }
+        }
 
         suspend fun runWithSubtype(subtype: Int, useHd: Boolean): RecordingResult {
             val playbackPath = "/cam/playback?channel=1&subtype=$subtype&starttime=$startTimeParam&endtime=$endTimeParam"
@@ -363,6 +372,7 @@ class ClipCaptureEngine(
                     latestChunkBytes.set(bytesWritten)
                     onProgress(stage, elapsedSec, bytesWritten, latestNetworkBytes.get())
                 },
+                onPartialChunkSaved = wrappedPartial,
                 sessionFactory = { attemptHd ->
                     val proxy = withContext(Dispatchers.IO) {
                         RtspSdpSanitizingProxy(
@@ -391,13 +401,14 @@ class ClipCaptureEngine(
         } catch (e: CancellationException) {
             throw e
         } catch (firstError: Exception) {
-            if (stopGracefullySignal.get() || initialSubtype == 1) throw firstError
+            if (stopGracefullySignal.get() || initialSubtype == 1 || partialSaved.get()) throw firstError
             val lower = firstError.message.orEmpty().lowercase()
             if ("401" in lower || "unauthorized" in lower || "refused" in lower) {
                 throw firstError
             }
             onProgress("Main stream failed; retrying SD sub-stream...", 0, 0L, latestNetworkBytes.get())
             if (outputChunkFile.exists()) outputChunkFile.delete()
+            onSubtypeFallback?.invoke(false)
             runWithSubtype(subtype = 1, useHd = false)
         }
     }

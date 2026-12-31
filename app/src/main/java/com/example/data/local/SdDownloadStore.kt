@@ -32,11 +32,19 @@ class SdDownloadStore(private val baseDir: File) {
             json.decodeFromString<SdResumableDownload>(jobFile.readText(Charsets.UTF_8))
         }.getOrNull() ?: return null
 
-        // Verify referenced chunk files still exist and recalculate bytes honestly
-        val validChunks = decoded.completedChunkPaths.filter { path ->
+        // Verify referenced chunk files still exist and recalculate bytes & duration honestly
+        val hasMatchingDurations = decoded.chunkDurationsSec.size == decoded.completedChunkPaths.size
+        val validPairs = decoded.completedChunkPaths.mapIndexedNotNull { idx, path ->
             val f = File(path)
-            f.exists() && f.length() > 0L
+            if (f.exists() && f.length() > 0L) {
+                val dur = if (hasMatchingDurations) decoded.chunkDurationsSec[idx].coerceAtLeast(0) else null
+                path to dur
+            } else {
+                null
+            }
         }
+        val validChunks = validPairs.map { it.first }
+        val validDurations = if (hasMatchingDurations) validPairs.mapNotNull { it.second } else emptyList()
         val validBytes = validChunks.sumOf { File(it).length() }
         val normalizedStatus = if (decoded.status == SdDownloadStatus.DOWNLOADING) {
             // If process died while DOWNLOADING, recover cleanly as PAUSED so user can resume
@@ -44,10 +52,11 @@ class SdDownloadStore(private val baseDir: File) {
         } else {
             decoded.status
         }
-        val adjustedDuration = if (validChunks.isEmpty() && decoded.completedDurationSec > 0 && normalizedStatus != SdDownloadStatus.COMPLETED) {
-            0
-        } else {
-            decoded.completedDurationSec
+        val adjustedDuration = when {
+            normalizedStatus == SdDownloadStatus.COMPLETED -> decoded.completedDurationSec
+            validChunks.isEmpty() -> 0
+            hasMatchingDurations -> validDurations.sum().coerceIn(0, decoded.totalDurationSec)
+            else -> decoded.completedDurationSec
         }
         val adjustedStage = if (decoded.status == SdDownloadStatus.DOWNLOADING) {
             if (adjustedDuration > 0) "Paused on last exit — tap Resume to continue."
@@ -58,6 +67,7 @@ class SdDownloadStore(private val baseDir: File) {
 
         decoded.copy(
             completedChunkPaths = validChunks,
+            chunkDurationsSec = validDurations,
             completedBytes = if (normalizedStatus == SdDownloadStatus.COMPLETED && validChunks.isEmpty()) {
                 decoded.completedBytes
             } else {

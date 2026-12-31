@@ -88,6 +88,47 @@ class SdResumableDownloadTest {
     }
 
     @Test
+    fun defaultChunkSize_checkpointsEveryMinuteAndMatchesJobId() {
+        val startMs = LocalDateTime.of(2026, 12, 27, 10, 0, 0).atZone(zone).toInstant().toEpochMilli()
+        val endMs = startMs + 120_000L // 2 minutes
+        val job = SdDownloadPlanner.createJob(startMs, endMs, "ImouClips", "SD", zoneId = zone)
+
+        assertEquals(SdDownloadPlanner.buildJobId(startMs, endMs, zone), job.jobId)
+        val firstChunk = SdDownloadPlanner.computeNextChunk(job, zoneId = zone)!!
+        assertEquals(60, firstChunk.durationSec)
+        assertEquals("2026_12_27_10_00_00", firstChunk.startTimeParam)
+        assertEquals("2026_12_27_10_01_00", firstChunk.endTimeParam)
+
+        // Simulate partial error after 23s of chunk 0: next chunk must resume at :23, not :00
+        val erroredJob = job.copy(
+            completedDurationSec = 23,
+            completedChunkPaths = listOf("/fake/chunk_000.mp4"),
+            chunkDurationsSec = listOf(23),
+            status = SdDownloadStatus.ERROR,
+            errorMessage = "454 Session Not Found"
+        )
+        val resumeChunk = SdDownloadPlanner.computeNextChunk(erroredJob, zoneId = zone)!!
+        assertEquals(1, resumeChunk.index)
+        assertEquals(60, resumeChunk.durationSec)
+        assertEquals("2026_12_27_10_00_23", resumeChunk.startTimeParam)
+        assertEquals("2026_12_27_10_01_23", resumeChunk.endTimeParam)
+    }
+
+    @Test
+    fun computeRecordedSeconds_neverFakesZeroFrameProgressAndPreservesFlatPtsFrames() {
+        // 0 frames must ALWAYS report 0s even if wall clock ran for 30s
+        assertEquals(0, com.example.media.LiveStreamMp4Recorder.computeRecordedSeconds(0L, 0, 30_000L, 60))
+        // Valid encoded PTS wins over inflated wall clock (buffering stall)
+        assertEquals(12, com.example.media.LiveStreamMp4Recorder.computeRecordedSeconds(12_400_000L, 180, 35_000L, 60))
+        // Broken/flat PTS with 45 frames (~3s at 15fps) must NOT drop to 0s and delete the MP4
+        assertEquals(3, com.example.media.LiveStreamMp4Recorder.computeRecordedSeconds(45L, 45, 5_000L, 60))
+        // Brief burst (8 frames, 1.2s wall) keeps 1s conservatively
+        assertEquals(1, com.example.media.LiveStreamMp4Recorder.computeRecordedSeconds(8L, 8, 1_200L, 60))
+        // Tiny sub-second fragment (<5 frames, <1s) stays 0s
+        assertEquals(0, com.example.media.LiveStreamMp4Recorder.computeRecordedSeconds(300_000L, 3, 400L, 60))
+    }
+
+    @Test
     fun pauseAndSimulatedProcessKill_recoversExactBytesAndResumesFromSavedOffset() {
         val tempDir = Files.createTempDirectory("sd_store_test").toFile()
         try {
@@ -106,6 +147,7 @@ class SdResumableDownloadTest {
                 completedDurationSec = 37,
                 completedBytes = chunk0.length(),
                 completedChunkPaths = listOf(chunk0.absolutePath),
+                chunkDurationsSec = listOf(37),
                 status = SdDownloadStatus.DOWNLOADING
             )
             store1.save(inFlight)
@@ -118,9 +160,10 @@ class SdResumableDownloadTest {
             assertEquals(37, recovered.completedDurationSec)
             assertEquals(chunk0Bytes.size.toLong(), recovered.completedBytes)
             assertEquals(1, recovered.completedChunkPaths.size)
+            assertEquals(listOf(37), recovered.chunkDurationsSec)
             assertEquals(30, SdDownloadPlanner.computeProgressPercent(recovered.completedDurationSec, 0, recovered.totalDurationSec))
 
-            val resumeChunk = SdDownloadPlanner.computeNextChunk(recovered, zoneId = zone)!!
+            val resumeChunk = SdDownloadPlanner.computeNextChunk(recovered, maxChunkSec = 300, zoneId = zone)!!
             assertEquals(1, resumeChunk.index)
             assertEquals(83, resumeChunk.durationSec)
             assertEquals("2026_12_27_14_00_37", resumeChunk.startTimeParam)
@@ -130,6 +173,55 @@ class SdResumableDownloadTest {
             store2.clearAll()
             assertNull(store2.load())
             assertFalse("Job directory must be deleted on discard", jobDir.exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun missingOneOfMultipleChunksAndLegacyJson_recalculateDurationAccurately() {
+        val tempDir = Files.createTempDirectory("sd_partial_test").toFile()
+        try {
+            val store = SdDownloadStore(tempDir)
+            val startMs = 1_700_000_000_000L
+            val job = SdDownloadPlanner.createJob(startMs, startMs + 180_000L, "ImouClips", "SD", zoneId = zone)
+            val jobDir = store.getJobDir(job.jobId)
+            val chunk0 = File(jobDir, "chunk_000.mp4").apply { writeBytes(ByteArray(1024) { 1 }) }
+            val chunk1Missing = File(jobDir, "chunk_001.mp4") // never created
+
+            store.save(
+                job.copy(
+                    completedDurationSec = 90,
+                    completedBytes = 5000L,
+                    completedChunkPaths = listOf(chunk0.absolutePath, chunk1Missing.absolutePath),
+                    chunkDurationsSec = listOf(60, 30),
+                    status = SdDownloadStatus.PAUSED
+                )
+            )
+            val reloaded = store.load()!!
+            assertEquals("Must recompute duration from surviving chunk only", 60, reloaded.completedDurationSec)
+            assertEquals(1024L, reloaded.completedBytes)
+            assertEquals(listOf(chunk0.absolutePath), reloaded.completedChunkPaths)
+            assertEquals(listOf(60), reloaded.chunkDurationsSec)
+
+            // Legacy JSON without chunkDurationsSec or isAutoPull must still decode cleanly
+            val legacyJson = """
+                {
+                  "jobId": "${job.jobId}",
+                  "startEpochMs": $startMs,
+                  "endEpochMs": ${startMs + 180_000L},
+                  "totalDurationSec": 180,
+                  "completedDurationSec": 60,
+                  "completedBytes": 1024,
+                  "completedChunkPaths": ["${chunk0.absolutePath.replace("\\", "\\\\")}"],
+                  "status": "PAUSED"
+                }
+            """.trimIndent()
+            File(tempDir, "active_job.json").writeText(legacyJson, Charsets.UTF_8)
+            val legacyLoaded = store.load()!!
+            assertEquals(60, legacyLoaded.completedDurationSec)
+            assertFalse(legacyLoaded.isAutoPull)
+            assertTrue(legacyLoaded.chunkDurationsSec.isEmpty())
         } finally {
             tempDir.deleteRecursively()
         }

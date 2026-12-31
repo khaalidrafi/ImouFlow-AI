@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material3.Button
@@ -94,11 +95,24 @@ fun SdCardScreen(
     var startMinute by remember { mutableIntStateOf(defaultStart.minute) }
     var endHour by remember { mutableIntStateOf(defaultEnd.hour) }
     var endMinute by remember { mutableIntStateOf(defaultEnd.minute) }
-    val isDownloading = sdDownloadUiState.job?.status == SdDownloadStatus.DOWNLOADING
+    val activeJob = sdDownloadUiState.job
+    val isDownloading = activeJob?.status == SdDownloadStatus.DOWNLOADING
+    val hasSavedPartialJob = activeJob != null &&
+        activeJob.status != SdDownloadStatus.COMPLETED &&
+        activeJob.status != SdDownloadStatus.IDLE &&
+        activeJob.completedDurationSec > 0
+    val isAutoPullDownloading = isDownloading && activeJob?.isAutoPull == true
+    val hasPausedAutoPull = hasSavedPartialJob && activeJob?.isAutoPull == true
+    val pausedAutoPullLabel = if (hasPausedAutoPull && activeJob != null) {
+        SdDownloadPlanner.formatDuration(activeJob.completedDurationSec)
+    } else {
+        ""
+    }
 
     var showDatePicker by remember { mutableStateOf(false) }
     var showStartTimePicker by remember { mutableStateOf(false) }
     var showEndTimePicker by remember { mutableStateOf(false) }
+    var showReplaceDialog by remember { mutableStateOf(false) }
 
     if (showDatePicker) {
         val dateState = rememberDatePickerState(
@@ -182,6 +196,48 @@ fun SdCardScreen(
         if (!e.isAfter(s)) e = e.plusDays(1)
         Duration.between(s, e).seconds.toInt().coerceAtLeast(5)
     }
+    val selectedEndParam = remember(selectedDate, startHour, startMinute, endHour, endMinute) {
+        val s = LocalDateTime.of(selectedDate, LocalTime.of(startHour, startMinute, 0))
+        var e = LocalDateTime.of(selectedDate, LocalTime.of(endHour, endMinute, 0))
+        if (!e.isAfter(s)) e = e.plusDays(1)
+        e.format(DateTimeFormatter.ofPattern("yyyy_MM_dd_HH_mm_ss", Locale.US))
+    }
+    val selectedJobId = SdDownloadPlanner.buildJobId(startParam, selectedEndParam)
+    val matchesSavedPartialJob = hasSavedPartialJob && activeJob?.jobId == selectedJobId
+
+    if (showReplaceDialog && activeJob != null) {
+        AlertDialog(
+            onDismissRequest = { showReplaceDialog = false },
+            title = { Text("Replace Paused Download?") },
+            text = {
+                Text(
+                    "You have ${SdDownloadPlanner.formatDuration(activeJob.completedDurationSec)} saved from an earlier SD pull. " +
+                        "Starting a new range will discard that saved progress."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showReplaceDialog = false
+                    onDownloadSegment(selectedDate, startHour, startMinute, endHour, endMinute)
+                }) {
+                    Text("Replace & Start New")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        showReplaceDialog = false
+                        onResumeDownload()
+                    }) {
+                        Text("Resume Saved")
+                    }
+                    TextButton(onClick = { showReplaceDialog = false }) {
+                        Text("Cancel")
+                    }
+                }
+            }
+        )
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(16.dp),
@@ -208,13 +264,29 @@ fun SdCardScreen(
             }
         }
 
+        // Active, paused, interrupted, or completed resumable download card stays at the top so Resume is never buried
+        if (activeJob != null && activeJob.status != SdDownloadStatus.IDLE) {
+            item {
+                SdDownloadProgressCard(
+                    state = sdDownloadUiState,
+                    onPause = onPauseDownload,
+                    onResume = onResumeDownload,
+                    onDiscard = onDiscardDownload,
+                    onDismissCompleted = onDismissCompletedDownload
+                )
+            }
+        }
+
         // Scheduled Auto SD Card Pull Card
         item {
             SdAutoPullCard(
                 config = sdAutoPullConfig,
                 feedbackState = sdAutoPullFeedback,
                 onUpdateConfig = onUpdateSdAutoPullConfig,
-                onRunNow = onRunSdAutoPullNow
+                onRunNow = onRunSdAutoPullNow,
+                isAutoPullDownloading = isAutoPullDownloading,
+                hasPausedAutoPull = hasPausedAutoPull,
+                pausedAutoPullLabel = pausedAutoPullLabel
             )
         }
 
@@ -299,16 +371,32 @@ fun SdCardScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Button(
-                            onClick = { onDownloadSegment(selectedDate, startHour, startMinute, endHour, endMinute) },
+                            onClick = {
+                                when {
+                                    matchesSavedPartialJob -> onResumeDownload()
+                                    hasSavedPartialJob -> showReplaceDialog = true
+                                    else -> onDownloadSegment(selectedDate, startHour, startMinute, endHour, endMinute)
+                                }
+                            },
                             enabled = !isDownloading,
                             modifier = Modifier
                                 .weight(1f)
                                 .minimumInteractiveComponentSize()
                                 .testTag("sd_download_rtsp_button")
                         ) {
-                            Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Icon(
+                                imageVector = if (matchesSavedPartialJob) Icons.Default.PlayArrow else Icons.Default.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isDownloading) "Pulling..." else "Pull via RTSP")
+                            Text(
+                                when {
+                                    isDownloading -> "Pulling..."
+                                    matchesSavedPartialJob -> "Resume Download"
+                                    else -> "Pull via RTSP"
+                                }
+                            )
                         }
 
                         OutlinedButton(
@@ -325,18 +413,6 @@ fun SdCardScreen(
                         }
                     }
                 }
-            }
-        }
-
-        if (sdDownloadUiState.job != null && sdDownloadUiState.job.status != SdDownloadStatus.IDLE) {
-            item {
-                SdDownloadProgressCard(
-                    state = sdDownloadUiState,
-                    onPause = onPauseDownload,
-                    onResume = onResumeDownload,
-                    onDiscard = onDiscardDownload,
-                    onDismissCompleted = onDismissCompletedDownload
-                )
             }
         }
 

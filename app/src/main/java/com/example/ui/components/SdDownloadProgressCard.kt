@@ -349,6 +349,7 @@ fun SdDownloadProgressCard(
                         isDownloading -> {
                             FilledTonalButton(
                                 onClick = onPause,
+                                enabled = !state.isPausing,
                                 modifier = Modifier
                                     .weight(1f)
                                     .minimumInteractiveComponentSize()
@@ -356,7 +357,7 @@ fun SdDownloadProgressCard(
                             ) {
                                 Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text("Pause")
+                                Text(if (state.isPausing) "Saving..." else "Pause")
                             }
                             IconButton(
                                 onClick = onDiscard,
@@ -380,7 +381,14 @@ fun SdDownloadProgressCard(
                             ) {
                                 Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (job.completedDurationSec > 0) "Resume Download" else "Retry Download")
+                                Text(
+                                    when {
+                                        job.completedDurationSec > 0 ->
+                                            "Resume from ${SdDownloadPlanner.formatDuration(job.completedDurationSec)}"
+                                        isPaused -> "Resume Download"
+                                        else -> "Retry Download"
+                                    }
+                                )
                             }
                             OutlinedButton(
                                 onClick = onDiscard,

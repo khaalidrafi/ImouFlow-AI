@@ -338,7 +338,9 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
                                 sdDownloadUiState = sdDownloadUiState,
                                 sdAutoPullConfig = sdAutoPullConfig,
                                 sdAutoPullFeedback = sdAutoPullFeedback,
-                                onDownloadSegment = viewModel::downloadSdSegment,
+                                onDownloadSegment = { date, sh, sm, eh, em ->
+                                    viewModel.downloadSdSegment(date, sh, sm, eh, em)
+                                },
                                 onPauseDownload = { viewModel.pauseSdDownload() },
                                 onResumeDownload = viewModel::resumeSdDownload,
                                 onDiscardDownload = viewModel::discardSdDownload,

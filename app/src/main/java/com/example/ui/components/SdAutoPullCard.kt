@@ -59,9 +59,12 @@ fun SdAutoPullCard(
     feedbackState: ActionFeedbackState,
     onUpdateConfig: ((SdAutoPullConfig) -> SdAutoPullConfig) -> Unit,
     onRunNow: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isAutoPullDownloading: Boolean = false,
+    hasPausedAutoPull: Boolean = false,
+    pausedAutoPullLabel: String = ""
 ) {
-    val isRunning = feedbackState is ActionFeedbackState.Working
+    val isRunning = feedbackState is ActionFeedbackState.Working || isAutoPullDownloading
     val intervalLabel = sdIntervalOptions.firstOrNull { it.first == config.intervalMinutes }?.second
         ?: "${config.intervalMinutes}m"
 
@@ -261,7 +264,15 @@ fun SdAutoPullCard(
                 } else {
                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Run Auto Pull Now (Last ${config.segmentMinutes}m)")
+                    Text(
+                        if (hasPausedAutoPull && pausedAutoPullLabel.isNotBlank()) {
+                            "Resume Auto Pull ($pausedAutoPullLabel)"
+                        } else if (hasPausedAutoPull) {
+                            "Resume Auto Pull"
+                        } else {
+                            "Run Auto Pull Now (Last ${config.segmentMinutes}m)"
+                        }
+                    )
                 }
             }
 

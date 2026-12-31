@@ -45,7 +45,8 @@ data class RecordingResult(
     val elapsedSec: Int,
     val sizeBytes: Long,
     val framesWritten: Int,
-    val wasPausedEarly: Boolean
+    val wasPausedEarly: Boolean,
+    val diagnosticMessage: String = ""
 )
 
 /**
@@ -97,12 +98,20 @@ object LiveStreamMp4Recorder {
         outputFile: File,
         stopGracefullySignal: AtomicBoolean? = null,
         onProgress: ((stage: String, elapsedSec: Int, bytesWritten: Long) -> Unit)? = null,
+        onPartialChunkSaved: ((RecordingResult) -> Unit)? = null,
         sessionFactory: suspend (useHd: Boolean) -> Pair<String, Closeable?>
     ): RecordingResult {
         if (outputFile.exists()) outputFile.delete()
         val width = if (preferHd) 1280 else 640
         val height = if (preferHd) 720 else 360
         val bitrate = if (preferHd) 2_000_000 else 800_000
+        val partialSaved = AtomicBoolean(false)
+        val wrappedPartialCallback: ((RecordingResult) -> Unit)? = onPartialChunkSaved?.let { cb ->
+            { res ->
+                partialSaved.set(true)
+                cb(res)
+            }
+        }
 
         return try {
             val (streamUrl, resource) = sessionFactory(preferHd)
@@ -119,7 +128,8 @@ object LiveStreamMp4Recorder {
                     bitrate = bitrate,
                     outputFile = outputFile,
                     stopGracefullySignal = stopGracefullySignal,
-                    onProgress = onProgress
+                    onProgress = onProgress,
+                    onPartialChunkSaved = wrappedPartialCallback
                 )
             } finally {
                 if (resource != null) {
@@ -129,7 +139,7 @@ object LiveStreamMp4Recorder {
         } catch (e: CancellationException) {
             throw e
         } catch (e: MediaCodec.CodecException) {
-            if (!preferHd || stopGracefullySignal?.get() == true) throw e
+            if (!preferHd || stopGracefullySignal?.get() == true || partialSaved.get()) throw e
             Log.w(TAG, "HD encoder (${width}x$height) failed; retrying 640x360 with fresh session", e)
             onProgress?.invoke("Retrying in SD (640×360)...", 0, 0L)
             if (outputFile.exists()) outputFile.delete()
@@ -148,7 +158,8 @@ object LiveStreamMp4Recorder {
                     bitrate = 800_000,
                     outputFile = outputFile,
                     stopGracefullySignal = stopGracefullySignal,
-                    onProgress = onProgress
+                    onProgress = onProgress,
+                    onPartialChunkSaved = wrappedPartialCallback
                 )
             } finally {
                 if (retryResource != null) {
@@ -171,7 +182,8 @@ object LiveStreamMp4Recorder {
         bitrate: Int,
         outputFile: File,
         stopGracefullySignal: AtomicBoolean?,
-        onProgress: ((stage: String, elapsedSec: Int, bytesWritten: Long) -> Unit)?
+        onProgress: ((stage: String, elapsedSec: Int, bytesWritten: Long) -> Unit)?,
+        onPartialChunkSaved: ((RecordingResult) -> Unit)? = null
     ): RecordingResult {
         val connectTimeoutMs = rtspTimeoutMs.coerceIn(5_000L, 30_000L) + 6_000L
         val recordDurationMs = durationSec.coerceIn(5, 600) * 1000L
@@ -192,6 +204,7 @@ object LiveStreamMp4Recorder {
         val drainError = AtomicReference<Throwable?>(null)
         val completed = AtomicBoolean(false)
         val stoppedByPause = AtomicBoolean(false)
+        val finishedNormally = AtomicBoolean(false)
         val startedAtMs = AtomicLong(0L)
 
         val drainThread = Thread({
@@ -218,7 +231,7 @@ object LiveStreamMp4Recorder {
             withContext(Dispatchers.Main.immediate) {
                 suspendCancellableCoroutine<Unit> { cont ->
                     fun finishSuccess(paused: Boolean = false) {
-                        if (paused) stoppedByPause.set(true)
+                        if (paused) stoppedByPause.set(true) else finishedNormally.set(true)
                         if (completed.compareAndSet(false, true) && cont.isActive) {
                             cont.resume(Unit)
                         }
@@ -267,18 +280,36 @@ object LiveStreamMp4Recorder {
                         readyFallbackJob?.cancel()
                         startedAtMs.set(SystemClock.elapsedRealtime())
                         Log.i(TAG, "Recording started ($reason) for ${durationSec}s -> ${outputFile.name}")
-                        onProgress?.invoke("Downloading video...", 0, 0L)
+                        onProgress?.invoke(
+                            if (framesWritten.get() > 0) "Downloading video..." else "Waiting for first video frame...",
+                            0,
+                            0L
+                        )
                         progressJob = mainScope.launch {
                             while (isActive && !completed.get()) {
+                                val wallElapsedMs = SystemClock.elapsedRealtime() - startedAtMs.get()
+                                val currentFrames = framesWritten.get()
+                                val recordedSec = computeRecordedSeconds(
+                                    encodedDurationUs = lastEncodedDurationUs.get(),
+                                    framesWritten = currentFrames,
+                                    wallElapsedMs = wallElapsedMs,
+                                    capSec = durationSec
+                                )
+                                val currentBytes = if (currentFrames > 0) maxOf(outputFile.length(), encodedBytes.get()) else 0L
                                 if (stopGracefullySignal?.get() == true) {
-                                    onProgress?.invoke("Saving partial clip...", computeElapsedSec(startedAtMs.get(), lastEncodedDurationUs.get(), durationSec), maxOf(outputFile.length(), encodedBytes.get()))
+                                    onProgress?.invoke(
+                                        if (currentFrames > 0) "Saving partial clip..." else "Pausing...",
+                                        recordedSec,
+                                        currentBytes
+                                    )
                                     finishSuccess(paused = true)
                                     break
                                 }
-                                val wallElapsedMs = SystemClock.elapsedRealtime() - startedAtMs.get()
-                                val elapsedSec = computeElapsedSec(startedAtMs.get(), lastEncodedDurationUs.get(), durationSec)
-                                val currentBytes = maxOf(outputFile.length(), encodedBytes.get())
-                                onProgress?.invoke("Downloading video...", elapsedSec, currentBytes)
+                                onProgress?.invoke(
+                                    if (currentFrames > 0) "Downloading video..." else "Waiting for first video frame...",
+                                    recordedSec,
+                                    currentBytes
+                                )
                                 if (wallElapsedMs >= recordDurationMs) {
                                     finishSuccess(paused = false)
                                     break
@@ -377,17 +408,17 @@ object LiveStreamMp4Recorder {
             connectWatchdogJob?.cancel()
             readyFallbackJob?.cancel()
 
-            // Stop player first so it stops submitting new frames into the encoder surface
+            // Stop player playback first so no new frames enter the surface,
+            // while keeping the surface attached until encoder EOS finishes flushing.
             withContext(Dispatchers.Main.immediate) {
                 runCatching {
                     player?.stop()
-                    player?.clearVideoSurface(inputSurface)
-                    player?.release()
                 }
-                player = null
             }
 
             // Signal end of stream and allow encoder drain thread to finalize MP4 moov atom
+            var muxerStoppedCleanly = false
+            var muxerStopError: Throwable? = null
             withContext(Dispatchers.IO) {
                 runCatching { encoder.signalEndOfInputStream() }
                 val waitDeadline = SystemClock.elapsedRealtime() + 4_000L
@@ -397,26 +428,88 @@ object LiveStreamMp4Recorder {
                 stopDrain.set(true)
                 runCatching { drainThread.join(1_000L) }
 
-                runCatching {
+                try {
                     if (muxerStarted.get() && framesWritten.get() > 0) {
                         muxer.stop()
+                        muxerStoppedCleanly = true
                     }
+                } catch (t: Throwable) {
+                    muxerStopError = t
+                    Log.w(TAG, "muxer.stop() failed during finalization", t)
                 }
                 runCatching { muxer.release() }
+            }
+
+            // Now safely detach surface and release player/encoder resources
+            withContext(Dispatchers.Main.immediate) {
+                runCatching {
+                    player?.clearVideoSurface(inputSurface)
+                    player?.release()
+                }
+                player = null
+            }
+            withContext(Dispatchers.IO) {
                 runCatching { encoder.stop() }
                 runCatching { encoder.release() }
                 runCatching { inputSurface.release() }
             }
+
+            val totalWallMs = if (startedAtMs.get() > 0L) (SystemClock.elapsedRealtime() - startedAtMs.get()) else 0L
+
+            // Preserve any valid finalized partial MP4 if the stream errored or coroutine cancelled mid-chunk
+            if (!finishedNormally.get() && !stoppedByPause.get()) {
+                val canSavePartial = drainError.get() == null &&
+                    muxerStoppedCleanly &&
+                    framesWritten.get() > 0 &&
+                    outputFile.exists() &&
+                    outputFile.length() > 0L
+                if (canSavePartial && onPartialChunkSaved != null) {
+                    val partialElapsedSec = computeRecordedSeconds(
+                        encodedDurationUs = lastEncodedDurationUs.get(),
+                        framesWritten = framesWritten.get(),
+                        wallElapsedMs = totalWallMs,
+                        capSec = durationSec
+                    )
+                    if (partialElapsedSec >= 1) {
+                        runCatching {
+                            onPartialChunkSaved.invoke(
+                                RecordingResult(
+                                    elapsedSec = partialElapsedSec,
+                                    sizeBytes = outputFile.length(),
+                                    framesWritten = framesWritten.get(),
+                                    wasPausedEarly = true
+                                )
+                            )
+                        }
+                    } else {
+                        runCatching { if (outputFile.exists()) outputFile.delete() }
+                    }
+                }
+            }
+
+            if (stoppedByPause.get() && !muxerStoppedCleanly && framesWritten.get() > 0 && muxerStopError != null) {
+                if (outputFile.exists()) outputFile.delete()
+                return RecordingResult(
+                    elapsedSec = 0,
+                    sizeBytes = 0L,
+                    framesWritten = 0,
+                    wasPausedEarly = true,
+                    diagnosticMessage = "MP4 finalize error: ${muxerStopError?.localizedMessage ?: muxerStopError?.javaClass?.simpleName}."
+                )
+            }
         }
 
-        // If user paused gracefully before any frame arrived, preserve zero-progress cleanly
+        val totalWallMs = if (startedAtMs.get() > 0L) (SystemClock.elapsedRealtime() - startedAtMs.get()) else 0L
+
+        // If user paused gracefully before any frame arrived, preserve zero-progress cleanly with reason
         if (stoppedByPause.get() && framesWritten.get() <= 0) {
             if (outputFile.exists()) outputFile.delete()
             return RecordingResult(
                 elapsedSec = 0,
                 sizeBytes = 0L,
                 framesWritten = 0,
-                wasPausedEarly = true
+                wasPausedEarly = true,
+                diagnosticMessage = "No video frames decoded yet when paused."
             )
         }
 
@@ -433,12 +526,34 @@ object LiveStreamMp4Recorder {
         }
 
         val finalElapsedSec = if (stoppedByPause.get()) {
-            computeElapsedSec(startedAtMs.get(), lastEncodedDurationUs.get(), durationSec)
+            computeRecordedSeconds(
+                encodedDurationUs = lastEncodedDurationUs.get(),
+                framesWritten = framesWritten.get(),
+                wallElapsedMs = totalWallMs,
+                capSec = durationSec
+            )
         } else {
             maxOf(
-                computeElapsedSec(startedAtMs.get(), lastEncodedDurationUs.get(), durationSec),
+                computeRecordedSeconds(
+                    encodedDurationUs = lastEncodedDurationUs.get(),
+                    framesWritten = framesWritten.get(),
+                    wallElapsedMs = totalWallMs,
+                    capSec = durationSec
+                ),
                 durationSec
             ).coerceAtMost(durationSec)
+        }
+
+        if (stoppedByPause.get() && finalElapsedSec < 1) {
+            val frames = framesWritten.get()
+            if (outputFile.exists()) outputFile.delete()
+            return RecordingResult(
+                elapsedSec = 0,
+                sizeBytes = 0L,
+                framesWritten = 0,
+                wasPausedEarly = true,
+                diagnosticMessage = "Only $frames frame${if (frames == 1) "" else "s"} (<1s) encoded when paused."
+            )
         }
 
         return RecordingResult(
@@ -449,10 +564,23 @@ object LiveStreamMp4Recorder {
         )
     }
 
-    private fun computeElapsedSec(startedAtMs: Long, encodedDurationUs: Long, capSec: Int): Int {
+    internal fun computeRecordedSeconds(
+        encodedDurationUs: Long,
+        framesWritten: Int,
+        wallElapsedMs: Long,
+        capSec: Int
+    ): Int {
+        if (framesWritten <= 0) return 0
         val byEncoded = (encodedDurationUs / 1_000_000L).toInt()
-        val byWall = if (startedAtMs > 0L) ((SystemClock.elapsedRealtime() - startedAtMs) / 1000L).toInt() else 0
-        return maxOf(byEncoded, byWall).coerceIn(0, capSec)
+        if (byEncoded >= 1) return byEncoded.coerceIn(1, capSec)
+        val byFrames = framesWritten / 15
+        val byWall = (wallElapsedMs / 1000L).toInt()
+        val fallback = when {
+            byFrames >= 1 -> byFrames
+            framesWritten >= 5 && byWall >= 1 -> byWall.coerceAtMost(2)
+            else -> 0
+        }
+        return fallback.coerceIn(0, capSec)
     }
 
     private fun createAvcEncoder(width: Int, height: Int, bitrate: Int): MediaCodec {
