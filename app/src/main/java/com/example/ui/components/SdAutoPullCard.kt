@@ -13,13 +13,16 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Autorenew
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
@@ -32,6 +35,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.model.SdAutoPullConfig
+import com.example.model.SdDownloadPlanner
 import com.example.ui.ActionFeedbackState
 import java.time.Instant
 import java.time.LocalDateTime
@@ -48,6 +52,17 @@ private val sdIntervalOptions = listOf(
     360L to "6h",
     720L to "12h",
     1440L to "24h"
+)
+
+private val sdSegmentOptions = listOf(
+    5 to "5m",
+    15 to "15m",
+    30 to "30m",
+    60 to "1h",
+    120 to "2h",
+    360 to "6h",
+    720 to "12h",
+    1440 to "24h"
 )
 
 private val LAST_RUN_FORMATTER = DateTimeFormatter.ofPattern("MMM d, HH:mm", Locale.US)
@@ -156,27 +171,54 @@ fun SdAutoPullCard(
             Spacer(modifier = Modifier.height(10.dp))
             Row(
                 horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Max Footage per Run", style = MaterialTheme.typography.labelLarge)
-                Text(
-                    text = "${config.segmentMinutes} min",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Text("Footage per Run", style = MaterialTheme.typography.labelLarge)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(
+                        onClick = {
+                            val step = if (config.segmentMinutes > 60) 15 else 5
+                            val next = (config.segmentMinutes - step).coerceAtLeast(1)
+                            onUpdateConfig { it.copy(segmentMinutes = next) }
+                        },
+                        modifier = Modifier.testTag("sd_auto_segment_minus")
+                    ) {
+                        Icon(Icons.Default.Remove, contentDescription = "Decrease footage duration")
+                    }
+                    Text(
+                        text = SdDownloadPlanner.formatSegmentMinutes(config.segmentMinutes),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    IconButton(
+                        onClick = {
+                            val step = if (config.segmentMinutes >= 60) 15 else 5
+                            val next = config.segmentMinutes + step
+                            onUpdateConfig { it.copy(segmentMinutes = next) }
+                        },
+                        modifier = Modifier.testTag("sd_auto_segment_plus")
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Increase footage duration")
+                    }
+                }
             }
-            Slider(
-                value = config.segmentMinutes.toFloat(),
-                onValueChange = { raw ->
-                    val mins = raw.roundToInt().coerceIn(1, 10)
-                    onUpdateConfig { it.copy(segmentMinutes = mins) }
-                },
-                valueRange = 1f..10f,
-                steps = 8,
-                modifier = Modifier.testTag("sd_auto_segment_slider")
-            )
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                sdSegmentOptions.forEach { (minutes, label) ->
+                    FilterChip(
+                        selected = config.segmentMinutes == minutes,
+                        onClick = { onUpdateConfig { it.copy(segmentMinutes = minutes) } },
+                        label = { Text(label) },
+                        modifier = Modifier.testTag("sd_auto_segment_${minutes}m")
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "SD playback pulls at 1× real-time speed; capped at 10 min per run to finish reliably within Android's background limit.",
+                text = "Runs in chunks with a live progress notification in the background, pausing and resuming cleanly if interrupted.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -260,7 +302,7 @@ fun SdAutoPullCard(
                             .testTag("sd_auto_pull_loader")
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Pulling Last ${config.segmentMinutes}m from SD...")
+                    Text("Pulling Last ${SdDownloadPlanner.formatSegmentMinutes(config.segmentMinutes)} from SD...")
                 } else {
                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
@@ -270,7 +312,7 @@ fun SdAutoPullCard(
                         } else if (hasPausedAutoPull) {
                             "Resume Auto Pull"
                         } else {
-                            "Run Auto Pull Now (Last ${config.segmentMinutes}m)"
+                            "Run Auto Pull Now (Last ${SdDownloadPlanner.formatSegmentMinutes(config.segmentMinutes)})"
                         }
                     )
                 }

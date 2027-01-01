@@ -282,6 +282,122 @@ class SdResumableDownloadTest {
     }
 
     @Test
+    fun appendCompletedChunk_updatesProgressIdempotentlyAndHandlesLegacyJobs() {
+        val startMs = LocalDateTime.of(2026, 12, 27, 12, 0, 0).atZone(zone).toInstant().toEpochMilli()
+        val endMs = startMs + 180_000L // 3 min
+        val initial = SdDownloadPlanner.createJob(startMs, endMs, "ImouClips", "SD", preferHd = true, zoneId = zone)
+
+        // Normal append updates paths, durations, bytes, and dynamic estimate
+        val afterFirst = SdDownloadPlanner.appendCompletedChunk(
+            job = initial,
+            chunkPath = "/tmp/chunk_000.mp4",
+            chunkBytes = 6_000_000L,
+            chunkElapsedSec = 60,
+            nowEpochMs = 1_000L
+        )
+        assertEquals(listOf("/tmp/chunk_000.mp4"), afterFirst.completedChunkPaths)
+        assertEquals(listOf(60), afterFirst.chunkDurationsSec)
+        assertEquals(60, afterFirst.completedDurationSec)
+        assertEquals(6_000_000L, afterFirst.completedBytes)
+        assertEquals(18_000_000L, afterFirst.estimatedTotalBytes)
+        assertEquals(1_000L, afterFirst.updatedAtEpochMs)
+
+        // Duplicate chunk path is ignored idempotently
+        val duplicate = SdDownloadPlanner.appendCompletedChunk(
+            job = afterFirst,
+            chunkPath = "/tmp/chunk_000.mp4",
+            chunkBytes = 6_000_000L,
+            chunkElapsedSec = 60,
+            nowEpochMs = 2_000L
+        )
+        assertEquals(afterFirst, duplicate)
+
+        // Invalid chunks (<1s or <=0 bytes) are skipped
+        assertEquals(
+            afterFirst,
+            SdDownloadPlanner.appendCompletedChunk(afterFirst, "/tmp/tiny.mp4", 500_000L, 0, 3_000L)
+        )
+        assertEquals(
+            afterFirst,
+            SdDownloadPlanner.appendCompletedChunk(afterFirst, "/tmp/empty.mp4", 0L, 30, 3_000L)
+        )
+
+        // Legacy job with non-empty paths but empty chunkDurationsSec stays empty instead of misaligning indices
+        val legacyJob = afterFirst.copy(chunkDurationsSec = emptyList())
+        val afterLegacyAppend = SdDownloadPlanner.appendCompletedChunk(
+            job = legacyJob,
+            chunkPath = "/tmp/chunk_001.mp4",
+            chunkBytes = 4_000_000L,
+            chunkElapsedSec = 60,
+            nowEpochMs = 4_000L
+        )
+        assertEquals(listOf("/tmp/chunk_000.mp4", "/tmp/chunk_001.mp4"), afterLegacyAppend.completedChunkPaths)
+        assertTrue(afterLegacyAppend.chunkDurationsSec.isEmpty())
+        assertEquals(120, afterLegacyAppend.completedDurationSec)
+        assertEquals(10_000_000L, afterLegacyAppend.completedBytes)
+        assertEquals(14_999_940L, afterLegacyAppend.estimatedTotalBytes)
+
+        // Completed duration clamps cleanly at totalDurationSec
+        val clamped = SdDownloadPlanner.appendCompletedChunk(
+            job = afterLegacyAppend,
+            chunkPath = "/tmp/chunk_002.mp4",
+            chunkBytes = 5_000_000L,
+            chunkElapsedSec = 75,
+            nowEpochMs = 5_000L
+        )
+        assertEquals(180, clamped.completedDurationSec)
+    }
+
+    @Test
+    fun formatSegmentMinutes_formatsMinutesAndHoursClearly() {
+        assertEquals("1m", SdDownloadPlanner.formatSegmentMinutes(0))
+        assertEquals("1m", SdDownloadPlanner.formatSegmentMinutes(1))
+        assertEquals("5m", SdDownloadPlanner.formatSegmentMinutes(5))
+        assertEquals("30m", SdDownloadPlanner.formatSegmentMinutes(30))
+        assertEquals("1h", SdDownloadPlanner.formatSegmentMinutes(60))
+        assertEquals("1h 30m", SdDownloadPlanner.formatSegmentMinutes(90))
+        assertEquals("2h", SdDownloadPlanner.formatSegmentMinutes(120))
+        assertEquals("24h", SdDownloadPlanner.formatSegmentMinutes(1440))
+    }
+
+    @Test
+    fun longAutoPull_plansAllChunksContiguouslyWithoutTenMinuteCap() {
+        val startMs = LocalDateTime.of(2026, 12, 27, 6, 0, 0).atZone(zone).toInstant().toEpochMilli()
+
+        for ((minutes, expectedChunks) in listOf(30 to 30, 120 to 120)) {
+            val endMs = startMs + minutes * 60_000L
+            var job = SdDownloadPlanner.createJob(
+                startEpochMs = startMs,
+                endEpochMs = endMs,
+                dcimSubfolder = "ImouClips",
+                sdFilePrefix = "SD",
+                preferHd = true,
+                isAutoPull = true,
+                zoneId = zone
+            )
+            var count = 0
+            var cursorMs = startMs
+            while (true) {
+                val chunk = SdDownloadPlanner.computeNextChunk(job, zoneId = zone) ?: break
+                assertEquals(cursorMs, chunk.startEpochMs)
+                assertEquals(60, chunk.durationSec)
+                cursorMs = chunk.endEpochMs
+                job = SdDownloadPlanner.appendCompletedChunk(
+                    job = job,
+                    chunkPath = "/fake/auto_${minutes}_$count.mp4",
+                    chunkBytes = 1_500_000L,
+                    chunkElapsedSec = chunk.durationSec
+                )
+                count++
+            }
+            assertEquals("Expected $expectedChunks chunks for ${minutes}m auto pull", expectedChunks, count)
+            assertEquals(endMs, cursorMs)
+            assertEquals(minutes * 60, job.completedDurationSec)
+            assertEquals(expectedChunks, job.chunkDurationsSec.size)
+        }
+    }
+
+    @Test
     fun proxyReportsLiveStagesAndReceivedBytes_andClosesCleanlyOnMidStreamPause() {
         val playbackSdp = """
             v=0

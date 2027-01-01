@@ -80,6 +80,7 @@ fun SdCardScreen(
     sdAutoPullFeedback: ActionFeedbackState,
     onDownloadSegment: (LocalDate, Int, Int, Int, Int) -> Unit,
     onPauseDownload: () -> Unit,
+    onForceStopDownload: () -> Unit,
     onResumeDownload: () -> Unit,
     onDiscardDownload: () -> Unit,
     onDismissCompletedDownload: () -> Unit,
@@ -264,19 +265,6 @@ fun SdCardScreen(
             }
         }
 
-        // Active, paused, interrupted, or completed resumable download card stays at the top so Resume is never buried
-        if (activeJob != null && activeJob.status != SdDownloadStatus.IDLE) {
-            item {
-                SdDownloadProgressCard(
-                    state = sdDownloadUiState,
-                    onPause = onPauseDownload,
-                    onResume = onResumeDownload,
-                    onDiscard = onDiscardDownload,
-                    onDismissCompleted = onDismissCompletedDownload
-                )
-            }
-        }
-
         // Scheduled Auto SD Card Pull Card
         item {
             SdAutoPullCard(
@@ -413,6 +401,20 @@ fun SdCardScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // Download progress / resume card sits directly below the pull card
+        if (activeJob != null && activeJob.status != SdDownloadStatus.IDLE) {
+            item {
+                SdDownloadProgressCard(
+                    state = sdDownloadUiState,
+                    onPause = onPauseDownload,
+                    onForceStop = onForceStopDownload,
+                    onResume = onResumeDownload,
+                    onDiscard = onDiscardDownload,
+                    onDismissCompleted = onDismissCompletedDownload
+                )
             }
         }
 

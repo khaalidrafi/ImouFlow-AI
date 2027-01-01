@@ -55,6 +55,7 @@ import com.example.model.SdDownloadUiState
 fun SdDownloadProgressCard(
     state: SdDownloadUiState,
     onPause: () -> Unit,
+    onForceStop: () -> Unit,
     onResume: () -> Unit,
     onDiscard: () -> Unit,
     onDismissCompleted: () -> Unit,
@@ -348,16 +349,19 @@ fun SdDownloadProgressCard(
                     when {
                         isDownloading -> {
                             FilledTonalButton(
-                                onClick = onPause,
-                                enabled = !state.isPausing,
+                                onClick = if (state.isPausing) onForceStop else onPause,
                                 modifier = Modifier
                                     .weight(1f)
                                     .minimumInteractiveComponentSize()
-                                    .testTag("sd_download_pause_button")
+                                    .testTag(if (state.isPausing) "sd_download_force_stop_button" else "sd_download_pause_button")
                             ) {
-                                Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Icon(
+                                    imageVector = if (state.isPausing) Icons.Default.Close else Icons.Default.Pause,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(if (state.isPausing) "Saving..." else "Pause")
+                                Text(if (state.isPausing) "Stop Now" else "Pause")
                             }
                             IconButton(
                                 onClick = onDiscard,

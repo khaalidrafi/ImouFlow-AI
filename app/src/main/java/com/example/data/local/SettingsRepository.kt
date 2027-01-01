@@ -236,7 +236,7 @@ class SettingsRepository(private val context: Context) {
         SdAutoPullConfig(
             enabled = prefs[Keys.SD_AUTO_ENABLED] ?: false,
             intervalMinutes = (prefs[Keys.SD_AUTO_INTERVAL_MIN] ?: 60L).coerceAtLeast(15L),
-            segmentMinutes = (prefs[Keys.SD_AUTO_SEGMENT_MIN] ?: 5).coerceIn(1, 10),
+            segmentMinutes = (prefs[Keys.SD_AUTO_SEGMENT_MIN] ?: 5).coerceAtLeast(1),
             delayLagMinutes = (prefs[Keys.SD_AUTO_DELAY_LAG_MIN] ?: 2).coerceIn(1, 15),
             wifiOnly = prefs[Keys.SD_AUTO_WIFI_ONLY] ?: true,
             lastPulledEndEpochMs = prefs[Keys.SD_AUTO_LAST_PULLED_END_MS] ?: 0L,
@@ -348,7 +348,7 @@ class SettingsRepository(private val context: Context) {
         context.appSettingsDataStore.edit { prefs ->
             prefs[Keys.SD_AUTO_ENABLED] = updated.enabled
             prefs[Keys.SD_AUTO_INTERVAL_MIN] = updated.intervalMinutes.coerceAtLeast(15L)
-            prefs[Keys.SD_AUTO_SEGMENT_MIN] = updated.segmentMinutes.coerceIn(1, 10)
+            prefs[Keys.SD_AUTO_SEGMENT_MIN] = updated.segmentMinutes.coerceAtLeast(1)
             prefs[Keys.SD_AUTO_DELAY_LAG_MIN] = updated.delayLagMinutes.coerceIn(1, 15)
             prefs[Keys.SD_AUTO_WIFI_ONLY] = updated.wifiOnly
             prefs[Keys.SD_AUTO_LAST_PULLED_END_MS] = updated.lastPulledEndEpochMs

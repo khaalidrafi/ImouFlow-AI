@@ -15,6 +15,8 @@ import com.example.guard.GuardRuntimeBus
 import com.example.guard.GuardWindowEvaluator
 import com.example.media.ClipCaptureEngine
 import com.example.media.LocalDeleteResult
+import com.example.media.SdDownloadBus
+import com.example.media.SdDownloadForegroundService
 import com.example.model.CameraSettings
 import com.example.model.GuardConfig
 import com.example.model.GuardRuntimeStatus
@@ -122,8 +124,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _sdDownloadFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
     val sdDownloadFeedback: StateFlow<ActionFeedbackState> = _sdDownloadFeedback.asStateFlow()
 
-    private val _sdDownloadUiState = MutableStateFlow(SdDownloadUiState())
-    val sdDownloadUiState: StateFlow<SdDownloadUiState> = _sdDownloadUiState.asStateFlow()
+    val sdDownloadUiState: StateFlow<SdDownloadUiState> = SdDownloadBus.state
 
     private val _sdAutoPullFeedback = MutableStateFlow<ActionFeedbackState>(ActionFeedbackState.Idle)
     val sdAutoPullFeedback: StateFlow<ActionFeedbackState> = _sdAutoPullFeedback.asStateFlow()
@@ -150,11 +151,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val livePreviewState: StateFlow<LivePreviewState> = _livePreviewState.asStateFlow()
 
     private var captureWorkObserverJob: Job? = null
-    private var sdAutoPullObserverJob: Job? = null
-    private var sdDownloadJob: Job? = null
-    private var sdPauseSignal = AtomicBoolean(false)
-    private var sdDiscardSignal = AtomicBoolean(false)
-    private var pendingResumeAfterPause = AtomicBoolean(false)
     private var pendingUploadRequest: PendingPhotosUploadRequest? = null
     private var pendingDeleteClipId: Long? = null
 
@@ -443,6 +439,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun restoreSavedSdDownload() {
         viewModelScope.launch(Dispatchers.IO) {
+            // If foreground service is already driving live state, don't overwrite it with disk snapshot
+            if (SdDownloadBus.state.value.job?.status == SdDownloadStatus.DOWNLOADING) return@launch
             val saved = sdDownloadStore.load() ?: return@launch
             if (saved.status == SdDownloadStatus.IDLE) return@launch
             val pct = SdDownloadPlanner.computeProgressPercent(
@@ -451,11 +449,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 totalDurationSec = saved.totalDurationSec,
                 isCompleted = saved.status == SdDownloadStatus.COMPLETED
             )
-            _sdDownloadUiState.value = SdDownloadUiState(
-                job = saved,
-                stageMessage = saved.stageMessage,
-                progressPercent = pct,
-                isIndeterminate = false
+            SdDownloadBus.update(
+                SdDownloadUiState(
+                    job = saved,
+                    stageMessage = saved.stageMessage,
+                    progressPercent = pct,
+                    isIndeterminate = false,
+                    isPausing = false
+                )
             )
         }
     }
@@ -468,7 +469,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         endMin: Int,
         forceRestart: Boolean = false
     ) {
-        if (sdDownloadJob?.isActive == true) return
+        if (SdDownloadBus.state.value.job?.status == SdDownloadStatus.DOWNLOADING) return
         viewModelScope.launch {
             val settings = settingsRepo.getCameraSettingsOnce()
             val zone = ZoneId.systemDefault()
@@ -481,7 +482,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val endMs = endDt.atZone(zone).toInstant().toEpochMilli()
             val requestedJobId = SdDownloadPlanner.buildJobId(startMs, endMs, zone)
 
-            val existing = _sdDownloadUiState.value.job
+            val existing = SdDownloadBus.state.value.job
                 ?: withContext(Dispatchers.IO) { sdDownloadStore.load() }
             if (!forceRestart &&
                 existing != null &&
@@ -489,13 +490,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 existing.status != SdDownloadStatus.COMPLETED &&
                 existing.completedDurationSec > 0
             ) {
-                val resumed = existing.copy(
-                    status = SdDownloadStatus.DOWNLOADING,
-                    stageMessage = "Resuming from ${SdDownloadPlanner.formatDuration(existing.completedDurationSec)}...",
-                    errorMessage = "",
-                    updatedAtEpochMs = System.currentTimeMillis()
-                )
-                runSdDownloadLoop(resumed)
+                SdDownloadForegroundService.startOrResume(getApplication())
                 return@launch
             }
 
@@ -508,384 +503,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 preferHd = (settings.streamSubtype == 0),
                 isAutoPull = false,
                 zoneId = zone
-            )
+            ).copy(status = SdDownloadStatus.PAUSED)
             withContext(Dispatchers.IO) { sdDownloadStore.save(job) }
-            runSdDownloadLoop(job)
+            SdDownloadForegroundService.startOrResume(getApplication())
         }
     }
 
     fun resumeSdDownload() {
-        val currentState = _sdDownloadUiState.value
-        val existing = currentState.job ?: return
+        val existing = SdDownloadBus.state.value.job ?: return
         if (existing.status == SdDownloadStatus.COMPLETED) return
-        if (sdDownloadJob?.isActive == true) {
-            if (currentState.isPausing) {
-                pendingResumeAfterPause.set(true)
-                _sdDownloadUiState.value = currentState.copy(
-                    stageMessage = "Resuming right after current part finishes saving..."
-                )
-            }
-            return
-        }
-        val resumed = existing.copy(
-            status = SdDownloadStatus.DOWNLOADING,
-            stageMessage = if (existing.completedDurationSec > 0) {
-                "Resuming from ${SdDownloadPlanner.formatDuration(existing.completedDurationSec)}..."
-            } else {
-                "Connecting to camera RTSP..."
-            },
-            errorMessage = "",
-            updatedAtEpochMs = System.currentTimeMillis()
-        )
-        runSdDownloadLoop(resumed)
+        if (existing.status == SdDownloadStatus.DOWNLOADING && !SdDownloadBus.state.value.isPausing) return
+        SdDownloadForegroundService.startOrResume(getApplication())
     }
 
-    fun pauseSdDownload(reasonMessage: String = "Paused — tap Resume to continue.") {
-        pendingResumeAfterPause.set(false)
-        val current = _sdDownloadUiState.value.job ?: return
-        if (current.status != SdDownloadStatus.DOWNLOADING) return
-        sdPauseSignal.set(true)
-        _sdDownloadUiState.value = _sdDownloadUiState.value.copy(
-            isPausing = true,
-            stageMessage = if (_sdDownloadUiState.value.activeChunkElapsedSec > 0) {
-                "Saving downloaded part before pausing..."
-            } else {
-                reasonMessage
-            }
-        )
+    fun pauseSdDownload() {
+        SdDownloadForegroundService.requestPause(getApplication())
     }
 
-    fun pauseSdDownloadForBackground() {
-        pendingResumeAfterPause.set(false)
-        val current = _sdDownloadUiState.value.job ?: return
-        if (current.status != SdDownloadStatus.DOWNLOADING) return
-        pauseSdDownload("Paused when you left the app — tap Resume to continue.")
+    fun forceStopSdDownload() {
+        SdDownloadForegroundService.requestForceStop(getApplication())
     }
 
     fun discardSdDownload() {
-        pendingResumeAfterPause.set(false)
-        sdDiscardSignal.set(true)
-        sdPauseSignal.set(true)
-        val existingJob = sdDownloadJob
-        sdDownloadJob = null
-        val jobToClear = _sdDownloadUiState.value.job
-        _sdDownloadUiState.value = SdDownloadUiState()
         _sdDownloadFeedback.value = ActionFeedbackState.Idle
         _sdAutoPullFeedback.value = ActionFeedbackState.Idle
-        viewModelScope.launch(Dispatchers.IO) {
-            existingJob?.cancel()
-            if (jobToClear != null) {
-                sdDownloadStore.clearJobFiles(jobToClear)
-            }
-            sdDownloadStore.clearAll()
-        }
+        SdDownloadForegroundService.requestDiscard(getApplication())
     }
 
     fun dismissCompletedSdDownload() {
-        _sdDownloadUiState.value = SdDownloadUiState()
+        SdDownloadBus.clear()
         _sdDownloadFeedback.value = ActionFeedbackState.Idle
         viewModelScope.launch(Dispatchers.IO) {
             sdDownloadStore.clearAll()
         }
-    }
-
-    private fun commitChunkIfValid(
-        job: SdResumableDownload,
-        chunkFile: File,
-        result: com.example.media.RecordingResult
-    ): SdResumableDownload {
-        if (result.framesWritten <= 0 || result.elapsedSec < 1) return job
-        if (!chunkFile.exists() || chunkFile.length() <= 0L) return job
-        if (chunkFile.absolutePath in job.completedChunkPaths) return job
-
-        val newChunks = job.completedChunkPaths + chunkFile.absolutePath
-        val newDurations = if (job.chunkDurationsSec.size == job.completedChunkPaths.size) {
-            job.chunkDurationsSec + result.elapsedSec
-        } else {
-            emptyList()
-        }
-        val newDuration = (job.completedDurationSec + result.elapsedSec)
-            .coerceAtMost(job.totalDurationSec)
-        val newBytes = job.completedBytes + result.sizeBytes
-        val newEstimate = SdDownloadPlanner.estimateTotalBytes(
-            totalDurationSec = job.totalDurationSec,
-            observedBytes = newBytes,
-            observedSec = newDuration,
-            preferHd = job.preferHd
-        )
-        return job.copy(
-            completedChunkPaths = newChunks,
-            chunkDurationsSec = newDurations,
-            completedDurationSec = newDuration,
-            completedBytes = newBytes,
-            estimatedTotalBytes = newEstimate,
-            updatedAtEpochMs = System.currentTimeMillis()
-        )
-    }
-
-    private fun runSdDownloadLoop(initialJob: SdResumableDownload) {
-        sdPauseSignal = AtomicBoolean(false)
-        sdDiscardSignal = AtomicBoolean(false)
-        pendingResumeAfterPause.set(false)
-        val pauseToken = sdPauseSignal
-        val discardToken = sdDiscardSignal
-        var activeJob = initialJob
-
-        _sdDownloadFeedback.value = ActionFeedbackState.Idle
-        _sdDownloadUiState.value = SdDownloadUiState(
-            job = activeJob,
-            stageMessage = activeJob.stageMessage,
-            progressPercent = SdDownloadPlanner.computeProgressPercent(
-                activeJob.completedDurationSec, 0, activeJob.totalDurationSec
-            ),
-            isIndeterminate = activeJob.completedDurationSec == 0
-        )
-
-        sdDownloadJob = viewModelScope.launch {
-            try {
-                val settings = settingsRepo.getCameraSettingsOnce()
-                val zone = ZoneId.systemDefault()
-                withContext(Dispatchers.IO) { sdDownloadStore.save(activeJob) }
-
-                while (true) {
-                    if (pauseToken.get()) {
-                        activeJob = activeJob.copy(
-                            status = SdDownloadStatus.PAUSED,
-                            stageMessage = if (activeJob.completedDurationSec > 0) {
-                                "Paused — tap Resume to continue."
-                            } else {
-                                "Paused before video started — tap Resume to retry."
-                            },
-                            updatedAtEpochMs = System.currentTimeMillis()
-                        )
-                        withContext(Dispatchers.IO) { sdDownloadStore.save(activeJob) }
-                        _sdDownloadUiState.value = _sdDownloadUiState.value.copy(
-                            job = activeJob,
-                            activeChunkElapsedSec = 0,
-                            activeChunkBytes = 0L,
-                            bytesPerSec = 0L,
-                            stageMessage = activeJob.stageMessage,
-                            isIndeterminate = false,
-                            progressPercent = SdDownloadPlanner.computeProgressPercent(
-                                activeJob.completedDurationSec, 0, activeJob.totalDurationSec
-                            )
-                        )
-                        return@launch
-                    }
-
-                    val chunk = SdDownloadPlanner.computeNextChunk(activeJob, zoneId = zone) ?: break
-                    val jobDir = withContext(Dispatchers.IO) { sdDownloadStore.getJobDir(activeJob.jobId) }
-                    val chunkFile = File(jobDir, String.format(Locale.US, "chunk_%03d.mp4", chunk.index))
-                    var lastSampleTimeMs = System.currentTimeMillis()
-                    var lastSampleBytes = 0L
-                    var smoothedRate = 0L
-
-                    val result = captureEngine.captureSdPlaybackChunkToFile(
-                        settings = settings,
-                        startTimeParam = chunk.startTimeParam,
-                        endTimeParam = chunk.endTimeParam,
-                        chunkDurationSec = chunk.durationSec,
-                        outputChunkFile = chunkFile,
-                        preferHd = activeJob.preferHd,
-                        stopGracefullySignal = pauseToken,
-                        onProgress = { stage, elapsedSec, chunkBytes, networkBytes ->
-                            val nowMs = System.currentTimeMillis()
-                            val dtMs = nowMs - lastSampleTimeMs
-                            if (dtMs >= 500L && chunkBytes > lastSampleBytes) {
-                                val instantRate = ((chunkBytes - lastSampleBytes) * 1000L) / dtMs
-                                smoothedRate = if (smoothedRate == 0L) instantRate else ((smoothedRate * 3 + instantRate) / 4)
-                                lastSampleBytes = chunkBytes
-                                lastSampleTimeMs = nowMs
-                            }
-                            val obsBytes = activeJob.completedBytes + chunkBytes
-                            val obsSec = activeJob.completedDurationSec + elapsedSec
-                            val updatedEstimate = SdDownloadPlanner.estimateTotalBytes(
-                                totalDurationSec = activeJob.totalDurationSec,
-                                observedBytes = obsBytes,
-                                observedSec = obsSec,
-                                preferHd = activeJob.preferHd
-                            )
-                            val updatedPct = SdDownloadPlanner.computeProgressPercent(
-                                completedDurationSec = activeJob.completedDurationSec,
-                                activeChunkElapsedSec = elapsedSec,
-                                totalDurationSec = activeJob.totalDurationSec
-                            )
-                            _sdDownloadUiState.value = SdDownloadUiState(
-                                job = activeJob.copy(estimatedTotalBytes = updatedEstimate),
-                                activeChunkElapsedSec = elapsedSec,
-                                activeChunkBytes = chunkBytes,
-                                networkBytesReceived = networkBytes,
-                                bytesPerSec = smoothedRate,
-                                stageMessage = if (pauseToken.get()) "Saving downloaded part before pausing..." else stage,
-                                progressPercent = updatedPct,
-                                isIndeterminate = (chunkBytes == 0L && elapsedSec == 0 && activeJob.completedDurationSec == 0),
-                                isPausing = pauseToken.get()
-                            )
-                        },
-                        onPartialChunkSaved = { partialResult ->
-                            if (!discardToken.get()) {
-                                activeJob = commitChunkIfValid(activeJob, chunkFile, partialResult)
-                            }
-                        },
-                        onSubtypeFallback = { newPreferHd ->
-                            activeJob = activeJob.copy(preferHd = newPreferHd)
-                        }
-                    )
-
-                    val updatedJob = commitChunkIfValid(activeJob, chunkFile, result)
-                    if (updatedJob !== activeJob) {
-                        activeJob = updatedJob
-                        withContext(Dispatchers.IO) { sdDownloadStore.save(activeJob) }
-                    }
-
-                    if (result.wasPausedEarly || pauseToken.get()) {
-                        val pausedMsg = if (activeJob.completedDurationSec > 0) {
-                            "Paused at ${SdDownloadPlanner.formatDuration(activeJob.completedDurationSec)} — tap Resume to continue."
-                        } else {
-                            val detail = result.diagnosticMessage.ifBlank { "Keep the app open until the bar starts moving." }
-                            "Paused before 1st second was saved — $detail"
-                        }
-                        activeJob = activeJob.copy(
-                            status = SdDownloadStatus.PAUSED,
-                            stageMessage = pausedMsg,
-                            updatedAtEpochMs = System.currentTimeMillis()
-                        )
-                        withContext(Dispatchers.IO) { sdDownloadStore.save(activeJob) }
-                        _sdDownloadUiState.value = SdDownloadUiState(
-                            job = activeJob,
-                            stageMessage = activeJob.stageMessage,
-                            progressPercent = SdDownloadPlanner.computeProgressPercent(
-                                activeJob.completedDurationSec, 0, activeJob.totalDurationSec
-                            ),
-                            isIndeterminate = false,
-                            isPausing = false
-                        )
-                        sdDownloadJob = null
-                        if (pendingResumeAfterPause.compareAndSet(true, false) && !discardToken.get()) {
-                            resumeSdDownload()
-                        }
-                        return@launch
-                    }
-                }
-
-                // All chunks complete — merge losslessly and save to DCIM MediaStore
-                _sdDownloadUiState.value = _sdDownloadUiState.value.copy(
-                    stageMessage = "Finalizing MP4 & saving to DCIM/${activeJob.dcimSubfolder}...",
-                    progressPercent = 99,
-                    isIndeterminate = false,
-                    isPausing = false
-                )
-                val outputFilename = SdDownloadPlanner.buildOutputFilename(
-                    prefix = activeJob.sdFilePrefix,
-                    startEpochMs = activeJob.startEpochMs,
-                    zoneId = zone
-                )
-                val outcome = captureEngine.finalizeSdDownloadChunks(
-                    settings = settings,
-                    chunkFiles = activeJob.completedChunkPaths.map { File(it) },
-                    outputFilename = outputFilename,
-                    totalDurationSec = activeJob.totalDurationSec,
-                    startLabel = SdDownloadPlanner.formatRtspTimeParam(activeJob.startEpochMs, zone),
-                    endLabel = SdDownloadPlanner.formatRtspTimeParam(activeJob.endEpochMs, zone),
-                    dcimSubfolder = activeJob.dcimSubfolder
-                )
-
-                if (activeJob.isAutoPull) {
-                    val syncNote = if (outcome.photosUploaded) " • Synced to Photos" else ""
-                    val summary = "Pulled ${outcome.filename}$syncNote"
-                    settingsRepo.updateSdAutoPullConfig {
-                        it.copy(
-                            lastPulledEndEpochMs = maxOf(it.lastPulledEndEpochMs, activeJob.endEpochMs),
-                            lastRunTimestampMs = System.currentTimeMillis(),
-                            lastRunSummary = summary,
-                            lastRunSuccess = true
-                        )
-                    }
-                    _sdAutoPullFeedback.value = ActionFeedbackState.Success(summary)
-                }
-
-                withContext(Dispatchers.IO) {
-                    sdDownloadStore.clearJobFiles(activeJob)
-                }
-                val finishedJob = activeJob.copy(
-                    completedDurationSec = activeJob.totalDurationSec,
-                    completedBytes = outcome.sizeBytes,
-                    completedChunkPaths = emptyList(),
-                    chunkDurationsSec = emptyList(),
-                    status = SdDownloadStatus.COMPLETED,
-                    stageMessage = "Download complete.",
-                    errorMessage = "",
-                    updatedAtEpochMs = System.currentTimeMillis()
-                )
-                withContext(Dispatchers.IO) { sdDownloadStore.save(finishedJob) }
-                _sdDownloadUiState.value = SdDownloadUiState(
-                    job = finishedJob,
-                    stageMessage = finishedJob.stageMessage,
-                    progressPercent = 100,
-                    isIndeterminate = false,
-                    isPausing = false,
-                    savedFilename = outcome.filename,
-                    photosUploaded = outcome.photosUploaded
-                )
-            } catch (e: CancellationException) {
-                if (!discardToken.get()) {
-                    activeJob = activeJob.copy(
-                        status = SdDownloadStatus.PAUSED,
-                        stageMessage = if (activeJob.completedDurationSec > 0) {
-                            "Paused at ${SdDownloadPlanner.formatDuration(activeJob.completedDurationSec)} — tap Resume to continue."
-                        } else {
-                            "Paused — tap Resume to continue."
-                        },
-                        updatedAtEpochMs = System.currentTimeMillis()
-                    )
-                    runCatching { sdDownloadStore.save(activeJob) }
-                }
-                throw e
-            } catch (e: Exception) {
-                Log.e("MainViewModel", "SD playback download failed", e)
-                val errMsg = e.localizedMessage ?: "SD download failed."
-                val savedNote = if (activeJob.completedDurationSec > 0) {
-                    "Interrupted at ${SdDownloadPlanner.formatDuration(activeJob.completedDurationSec)} — progress saved. Tap Resume to continue."
-                } else {
-                    "Download interrupted before video started — tap Retry."
-                }
-                activeJob = activeJob.copy(
-                    status = SdDownloadStatus.ERROR,
-                    stageMessage = savedNote,
-                    errorMessage = errMsg,
-                    updatedAtEpochMs = System.currentTimeMillis()
-                )
-                withContext(Dispatchers.IO) { sdDownloadStore.save(activeJob) }
-                if (activeJob.isAutoPull) {
-                    settingsRepo.updateSdAutoPullConfig {
-                        it.copy(
-                            lastRunTimestampMs = System.currentTimeMillis(),
-                            lastRunSummary = savedNote,
-                            lastRunSuccess = false
-                        )
-                    }
-                    _sdAutoPullFeedback.value = ActionFeedbackState.Error(errMsg)
-                }
-                _sdDownloadUiState.value = SdDownloadUiState(
-                    job = activeJob,
-                    stageMessage = activeJob.stageMessage,
-                    progressPercent = SdDownloadPlanner.computeProgressPercent(
-                        activeJob.completedDurationSec, 0, activeJob.totalDurationSec
-                    ),
-                    isIndeterminate = false,
-                    isPausing = false
-                )
-            } finally {
-                if (sdDownloadJob?.isActive == false) {
-                    sdDownloadJob = null
-                }
-            }
-        }
-    }
-
-    override fun onCleared() {
-        sdPauseSignal.set(true)
-        super.onCleared()
     }
 
     fun queryCloudSdRecords(
@@ -934,7 +584,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun triggerSdAutoPullNow() {
-        val existing = _sdDownloadUiState.value.job
+        val existing = SdDownloadBus.state.value.job
         if (existing != null &&
             existing.isAutoPull &&
             existing.status != SdDownloadStatus.COMPLETED &&
@@ -943,7 +593,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             resumeSdDownload()
             return
         }
-        if (sdDownloadJob?.isActive == true) return
+        if (SdDownloadBus.state.value.job?.status == SdDownloadStatus.DOWNLOADING) return
         viewModelScope.launch {
             val cfg = settingsRepo.getSdAutoPullConfigOnce()
             val settings = settingsRepo.getCameraSettingsOnce()
@@ -962,9 +612,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     sdFilePrefix = settings.sdFilePrefix,
                     preferHd = (settings.streamSubtype == 0),
                     isAutoPull = true
-                )
+                ).copy(status = SdDownloadStatus.PAUSED)
                 withContext(Dispatchers.IO) { sdDownloadStore.save(job) }
-                runSdDownloadLoop(job)
+                SdDownloadForegroundService.startOrResume(getApplication())
             }
         }
     }

@@ -338,6 +338,7 @@ class ClipCaptureEngine(
         outputChunkFile: File,
         preferHd: Boolean,
         stopGracefullySignal: java.util.concurrent.atomic.AtomicBoolean,
+        activeResourceRef: java.util.concurrent.atomic.AtomicReference<java.io.Closeable?>? = null,
         onProgress: (stage: String, elapsedSec: Int, chunkBytes: Long, networkBytes: Long) -> Unit,
         onPartialChunkSaved: ((RecordingResult) -> Unit)? = null,
         onSubtypeFallback: ((newPreferHd: Boolean) -> Unit)? = null
@@ -367,6 +368,7 @@ class ClipCaptureEngine(
                 preferHd = useHd,
                 outputFile = outputChunkFile,
                 stopGracefullySignal = stopGracefullySignal,
+                activeResourceRef = activeResourceRef,
                 onProgress = { stage, elapsedSec, bytesWritten ->
                     latestElapsedSec.set(elapsedSec)
                     latestChunkBytes.set(bytesWritten)

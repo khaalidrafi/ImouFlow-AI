@@ -97,6 +97,51 @@ class SdAndCaptureLogicTest {
     }
 
     @Test
+    fun sdAutoPullWindow_supportsDurationsBeyondTenMinutes() {
+        val now = 1_700_000_000_000L
+        val lagMin = 2
+        val targetEnd = now - lagMin * 60_000L
+
+        for (segMin in listOf(30, 60, 120, 1440)) {
+            val cfg = SdAutoPullConfig(enabled = true, segmentMinutes = segMin, delayLagMinutes = lagMin)
+            val expectedSec = segMin * 60
+            val manual = SdAutoPullWorker.computeSdPullWindow(cfg, now, isManual = true) as SdPullWindowPlan.Pull
+            assertEquals("Manual $segMin m duration", expectedSec, manual.durationSec)
+            assertEquals(targetEnd - segMin * 60_000L, manual.startEpochMs)
+            assertEquals(targetEnd, manual.endEpochMs)
+
+            val periodic = SdAutoPullWorker.computeSdPullWindow(cfg, now, isManual = false) as SdPullWindowPlan.Pull
+            assertEquals("Periodic $segMin m duration", expectedSec, periodic.durationSec)
+            assertEquals(targetEnd - segMin * 60_000L, periodic.startEpochMs)
+            assertEquals(targetEnd, periodic.endEpochMs)
+        }
+
+        // Resuming a 60m auto pull after a 3-hour gap pulls the next full 60m slice from the watermark
+        val sixtyCfg = SdAutoPullConfig(
+            enabled = true,
+            segmentMinutes = 60,
+            delayLagMinutes = lagMin,
+            lastPulledEndEpochMs = targetEnd - 3L * 3600_000L
+        )
+        val resumed = SdAutoPullWorker.computeSdPullWindow(sixtyCfg, now, isManual = false) as SdPullWindowPlan.Pull
+        assertEquals(targetEnd - 3L * 3600_000L, resumed.startEpochMs)
+        assertEquals(targetEnd - 2L * 3600_000L, resumed.endEpochMs)
+        assertEquals(3600, resumed.durationSec)
+
+        // Lookback window scales with segment duration so a 24h segment with a 30h gap resumes instead of resetting
+        val dayCfg = SdAutoPullConfig(
+            enabled = true,
+            segmentMinutes = 1440,
+            delayLagMinutes = lagMin,
+            lastPulledEndEpochMs = targetEnd - 30L * 3600_000L
+        )
+        val dayResumed = SdAutoPullWorker.computeSdPullWindow(dayCfg, now, isManual = false) as SdPullWindowPlan.Pull
+        assertEquals(targetEnd - 30L * 3600_000L, dayResumed.startEpochMs)
+        assertEquals(targetEnd - 6L * 3600_000L, dayResumed.endEpochMs)
+        assertEquals(86_400, dayResumed.durationSec)
+    }
+
+    @Test
     fun formatErrorDetails_mapsCommonRtspFailuresToHelpfulHints() {
         assertTrue(LiveStreamMp4Recorder.formatErrorDetails("ERR", "401 Unauthorized", true).contains("Safety Code"))
         assertTrue(LiveStreamMp4Recorder.formatErrorDetails("ERR", "404 Not Found", true).contains("time range"))

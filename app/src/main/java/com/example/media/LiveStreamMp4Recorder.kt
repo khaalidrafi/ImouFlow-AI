@@ -97,6 +97,7 @@ object LiveStreamMp4Recorder {
         preferHd: Boolean,
         outputFile: File,
         stopGracefullySignal: AtomicBoolean? = null,
+        activeResourceRef: AtomicReference<Closeable?>? = null,
         onProgress: ((stage: String, elapsedSec: Int, bytesWritten: Long) -> Unit)? = null,
         onPartialChunkSaved: ((RecordingResult) -> Unit)? = null,
         sessionFactory: suspend (useHd: Boolean) -> Pair<String, Closeable?>
@@ -115,7 +116,17 @@ object LiveStreamMp4Recorder {
 
         return try {
             val (streamUrl, resource) = sessionFactory(preferHd)
+            activeResourceRef?.set(resource)
             try {
+                if (stopGracefullySignal?.get() == true) {
+                    return RecordingResult(
+                        elapsedSec = 0,
+                        sizeBytes = 0L,
+                        framesWritten = 0,
+                        wasPausedEarly = true,
+                        diagnosticMessage = "Paused before connecting."
+                    )
+                }
                 recordInternal(
                     context = context,
                     streamUrl = streamUrl,
@@ -132,8 +143,11 @@ object LiveStreamMp4Recorder {
                     onPartialChunkSaved = wrappedPartialCallback
                 )
             } finally {
+                activeResourceRef?.compareAndSet(resource, null)
                 if (resource != null) {
-                    withContext(Dispatchers.IO) { runCatching { resource.close() } }
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        runCatching { resource.close() }
+                    }
                 }
             }
         } catch (e: CancellationException) {
@@ -145,6 +159,7 @@ object LiveStreamMp4Recorder {
             if (outputFile.exists()) outputFile.delete()
             // Always create a brand-new session/proxy so single-accept loopback sockets never hang
             val (retryUrl, retryResource) = sessionFactory(false)
+            activeResourceRef?.set(retryResource)
             try {
                 recordInternal(
                     context = context,
@@ -162,8 +177,11 @@ object LiveStreamMp4Recorder {
                     onPartialChunkSaved = wrappedPartialCallback
                 )
             } finally {
+                activeResourceRef?.compareAndSet(retryResource, null)
                 if (retryResource != null) {
-                    withContext(Dispatchers.IO) { runCatching { retryResource.close() } }
+                    withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
+                        runCatching { retryResource.close() }
+                    }
                 }
             }
         }
@@ -340,7 +358,7 @@ object LiveStreamMp4Recorder {
                                 )
                                 return@launch
                             }
-                            delay(250L)
+                            delay(150L)
                         }
                     }
 
@@ -410,23 +428,26 @@ object LiveStreamMp4Recorder {
 
             // Stop player playback first so no new frames enter the surface,
             // while keeping the surface attached until encoder EOS finishes flushing.
-            withContext(Dispatchers.Main.immediate) {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
                 runCatching {
                     player?.stop()
                 }
             }
 
-            // Signal end of stream and allow encoder drain thread to finalize MP4 moov atom
+            // Signal end of stream and allow encoder drain thread to finalize MP4 moov atom (bounded wait)
             var muxerStoppedCleanly = false
             var muxerStopError: Throwable? = null
-            withContext(Dispatchers.IO) {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                 runCatching { encoder.signalEndOfInputStream() }
-                val waitDeadline = SystemClock.elapsedRealtime() + 4_000L
+                val waitDeadline = SystemClock.elapsedRealtime() + 2_000L
                 while (drainThread.isAlive && SystemClock.elapsedRealtime() < waitDeadline) {
-                    runCatching { drainThread.join(150L) }
+                    runCatching { drainThread.join(100L) }
                 }
                 stopDrain.set(true)
-                runCatching { drainThread.join(1_000L) }
+                if (drainThread.isAlive) {
+                    runCatching { drainThread.interrupt() }
+                    runCatching { drainThread.join(500L) }
+                }
 
                 try {
                     if (muxerStarted.get() && framesWritten.get() > 0) {
@@ -441,14 +462,14 @@ object LiveStreamMp4Recorder {
             }
 
             // Now safely detach surface and release player/encoder resources
-            withContext(Dispatchers.Main.immediate) {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.Main.immediate) {
                 runCatching {
                     player?.clearVideoSurface(inputSurface)
                     player?.release()
                 }
                 player = null
             }
-            withContext(Dispatchers.IO) {
+            withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) {
                 runCatching { encoder.stop() }
                 runCatching { encoder.release() }
                 runCatching { inputSurface.release() }

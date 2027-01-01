@@ -204,6 +204,52 @@ object SdDownloadPlanner {
         }
     }
 
+    fun appendCompletedChunk(
+        job: SdResumableDownload,
+        chunkPath: String,
+        chunkBytes: Long,
+        chunkElapsedSec: Int,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): SdResumableDownload {
+        if (chunkElapsedSec < 1 || chunkBytes <= 0L || chunkPath in job.completedChunkPaths) {
+            return job
+        }
+        val newChunks = job.completedChunkPaths + chunkPath
+        val newDurations = if (job.chunkDurationsSec.size == job.completedChunkPaths.size) {
+            job.chunkDurationsSec + chunkElapsedSec
+        } else {
+            emptyList()
+        }
+        val newDuration = (job.completedDurationSec + chunkElapsedSec)
+            .coerceAtMost(job.totalDurationSec)
+        val newBytes = job.completedBytes + chunkBytes
+        val newEstimate = estimateTotalBytes(
+            totalDurationSec = job.totalDurationSec,
+            observedBytes = newBytes,
+            observedSec = newDuration,
+            preferHd = job.preferHd
+        )
+        return job.copy(
+            completedChunkPaths = newChunks,
+            chunkDurationsSec = newDurations,
+            completedDurationSec = newDuration,
+            completedBytes = newBytes,
+            estimatedTotalBytes = newEstimate,
+            updatedAtEpochMs = nowEpochMs
+        )
+    }
+
+    fun formatSegmentMinutes(minutes: Int): String {
+        val safe = minutes.coerceAtLeast(1)
+        val hrs = safe / 60
+        val rem = safe % 60
+        return when {
+            hrs > 0 && rem == 0 -> "${hrs}h"
+            hrs > 0 -> "${hrs}h ${rem}m"
+            else -> "${safe}m"
+        }
+    }
+
     fun formatSizeReport(
         downloadedBytes: Long,
         estimatedTotalBytes: Long,

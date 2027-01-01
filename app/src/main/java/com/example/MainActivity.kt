@@ -42,20 +42,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavDestination.Companion.hasRoute
@@ -160,18 +155,6 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
     val rtspTestFeedback by viewModel.rtspTestFeedback.collectAsStateWithLifecycle()
     val photosFeedback by viewModel.photosFeedback.collectAsStateWithLifecycle()
     val livePreviewState by viewModel.livePreviewState.collectAsStateWithLifecycle()
-
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val activity = LocalContext.current as? Activity
-    DisposableEffect(lifecycleOwner, activity) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && activity?.isChangingConfigurations != true) {
-                viewModel.pauseSdDownloadForBackground()
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
 
     val pendingPhotosConsentSender by viewModel.pendingPhotosConsentSender.collectAsStateWithLifecycle()
     val pendingLocalDeleteSender by viewModel.pendingLocalDeleteSender.collectAsStateWithLifecycle()
@@ -341,7 +324,8 @@ fun ImouClipSyncRoot(viewModel: MainViewModel = viewModel()) {
                                 onDownloadSegment = { date, sh, sm, eh, em ->
                                     viewModel.downloadSdSegment(date, sh, sm, eh, em)
                                 },
-                                onPauseDownload = { viewModel.pauseSdDownload() },
+                                onPauseDownload = viewModel::pauseSdDownload,
+                                onForceStopDownload = viewModel::forceStopSdDownload,
                                 onResumeDownload = viewModel::resumeSdDownload,
                                 onDiscardDownload = viewModel::discardSdDownload,
                                 onDismissCompletedDownload = viewModel::dismissCompletedSdDownload,
